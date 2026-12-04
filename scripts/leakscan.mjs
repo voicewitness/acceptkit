@@ -24,6 +24,8 @@ const GENERIC = [
   { name: '外挂卷路径', re: /\/Volumes\/[\w.-]+/ },
   { name: '邮箱', re: /[\w.+-]+@(?!users\.noreply\.github\.com\b|example\.(com|org)\b)[\w-]+\.[\w.-]+/ },
   { name: '长十六进制令牌', re: /\b[0-9a-f]{40,}\b/ },
+  // 别的仓库：开源仓只认自己（voicewitness/acceptkit）。实测外部贡献的测试里写着别人的仓库名和 PR 号，通用规则没抓到
+  { name: '其他仓库', re: /\b(github|gitlab)\.com\/(?!voicewitness\/acceptkit\b)[\w.-]+\/[\w.-]+|(?<![\w./-])(?!voicewitness\/acceptkit\b)[A-Za-z][\w.-]*\/[\w.-]+\s*(PR|MR|pull|issue)?\s*#\d+/i },
   { name: '内网风格域名', re: /\b[\w-]+\.(corp|internal|intra|lan)\b(?!\.example)/ },
 ];
 // 允许出现的占位与示例（文档、测试里用）
@@ -42,7 +44,7 @@ if (denyFile) {
 // 第三层：从私有项目收集词汇。只收足够独特的（≥ 6 个字符、不是常见词），免得把通用词整篇报出来
 const COMMON = new Set(['android', 'acceptance', 'default', 'example', 'project', 'screenshot', 'install', 'uninstall', 'device', 'platform']);
 // 内核自己定义的通用名（内置执行器、文档示例里的操作 id）：私有项目也会用到它们，那是项目在用内核，不是泄漏
-const KERNEL_NAMES = new Set(['json-file', 'file-grep', 'read-json', 'log-grep', 'diag-query']);
+const KERNEL_NAMES = new Set(['json-file', 'file-grep', 'read-json', 'log-grep', 'diag-query', 'page-text', 'demo-diag']);
 const vocab = new Set();
 for (const root of (process.env.ACCEPTKIT_PRIVATE_PROJECTS || '').split(':').filter(Boolean)) {
   const add = v => { const t = String(v || '').trim(); if (t.length >= 6 && !COMMON.has(t.toLowerCase()) && !KERNEL_NAMES.has(t) && !/^[\d.]+$/.test(t)) vocab.add(t); };
