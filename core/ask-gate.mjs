@@ -9,8 +9,9 @@
 //      执行者确认这件事真不是自己能定的，写 --not-mine 说清为什么（记下来，owner 看得到）
 //   4. 只放行四类：改产品行为或验收范围 / 动别人的资源或排期 / 对外发布或不可逆操作 / 接受风险。放行的要带上下文、选项和后果、推荐
 // 台账在项目数据目录 state/asks/<需求>.json。
-import { readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { allEntries } from './knowledge.mjs';
 
 export const ASK_KINDS = { behavior: '改产品行为或验收范围', others: '动别人的资源或排期', irreversible: '对外发布或不可逆的操作', risk: '接受一个风险' };
 export const EXECUTOR_OWNS = [
@@ -33,15 +34,17 @@ export function grams(t) {
 }
 const shared = (a, b) => { const B = grams(b); return [...grams(a)].filter(g => B.has(g)); };
 // 规则管的是哪个动作：规则里写了动作词，问题里也得是这个动作才算一件事（「测试账号登录由执行者做」管登录，不管「要不要找业务方要账号类策略的入口」）
-const ACTIONS = ['登录', '登陆', '安装', '装包', '卸载', '重启', '冷启', '重试', '重跑', '截图', '录屏', '切换', '注入', 'mock', '下发', '清数据', '清缓存', '授权', '开通', '申请', '抓包', '编译', '构建', '打包', '发布', '回滚'];
+const ACTIONS = ['登录', '登陆', '安装', '装包', '卸载', '重启', '冷启', '重试', '重跑', '截图', '录屏', '切换', '注入', 'mock', '下发', '清数据', '清缓存', '授权', '开通', '申请', '抓包', '编译', '构建', '打包', '发布', '回滚', '限流', '频控', '豁免', '解封'];
 const actionsOf = t => ACTIONS.filter(a => String(t).toLowerCase().includes(a));
 
-/** 项目知识里的「不问 owner」规则 → [{ text, ref }] */
+/** 项目与已引用 L1 宿主知识包里的「不问 owner」规则 → [{ text, ref }] */
 export function ownsRules(root) {
-  const dir = join(root, 'knowledge'), out = [];
-  let fs = []; try { fs = readdirSync(dir).filter(f => f.endsWith('.md')); } catch { return out; }
-  for (const f of fs) { let L = []; try { L = readFileSync(join(dir, f), 'utf8').split('\n'); } catch { continue; }
-    L.forEach((l, i) => { if (OWNS_LINE.test(l)) out.push({ text: l.replace(/^\s*[-*]\s*/, '').trim(), ref: `knowledge/${f}:${i + 1}` }); }); }
+  const out = [];
+  for (const e of allEntries(root)) {
+    if (!OWNS_LINE.test(e.text)) continue;
+    const ref = e.scope === 'project' ? `${e.rel}:${e.line}` : `[${e.scope}] ${e.rel}:${e.line}`;
+    out.push({ text: e.text, ref });
+  }
   return out;
 }
 
@@ -62,8 +65,9 @@ function answered(root, D, plan, blockers) {
 /**
  * 该不该问 → { ok: true } | { ok: false, why, ref?, text? }。
  * notMine = 执行者说这件事真不是自己能定的理由（只能越过通用清单，越不过项目规则和已答）
+ * rulesOnly = 只查项目/宿主知识里的 #executor-owns 规则（供 record --status blocked 挡住已知自解路径，不误拦其它外部依赖）
  */
-export function askCheck(root, D, question, { plan = null, blockers = [], notMine = '' } = {}) {
+export function askCheck(root, D, question, { plan = null, blockers = [], notMine = '', rulesOnly = false } = {}) {
   const mine = String(notMine || '').trim().length >= 8;
   // 说的是一件事：重合 4 个词以上，或 3 个且占问题的三成（只重合「测试账号」这种泛词的不算 —— 要新账号和登录已有账号是两回事）
   const qn = grams(question).size || 1;
@@ -73,8 +77,9 @@ export function askCheck(root, D, question, { plan = null, blockers = [], notMin
     const acts = actionsOf(r.text); if (acts.length && !acts.some(a => actionsOf(question).includes(a))) continue;
     // 执行者确认不是这条规则管的事：写理由放行，理由连同越过的规则一起给 owner 看
     if (mine) return { ok: true, overrode: r.ref, overrode_text: r.text };
-    return { ok: false, why: 'project_rule', ref: r.ref, text: r.text, msg: `这是你的活，项目里写过不问 owner：「${r.text}」（${r.ref}）。真不是这条规则管的事，加 --not-mine "<为什么不是>" 再提（理由和这条规则会一起给 owner 看）` };
+    return { ok: false, why: 'project_rule', ref: r.ref, text: r.text, msg: `这是你的活，项目/宿主知识里写过不问 owner：「${r.text}」（${r.ref}）。真按规则走完仍被外部挡住，加 --not-mine "<为什么不是>" 再提（理由和这条规则会一起给 owner 看）` };
   }
+  if (rulesOnly) return { ok: true };
   const qg = grams(question).size || 1;
   for (const x of answered(root, D, plan, blockers)) {
     const s = shared(question, x.q);
@@ -109,6 +114,13 @@ export function answerAsk(root, D, id, { by, quote, option = null }) {
   if (!by || !String(quote || '').trim()) throw new Error('答复只认 owner 本人：要 --by <他> --quote "<原话>"');
   const xs = loadAsks(root, D), x = xs.find(y => y.id === id); if (!x) throw new Error(`${D} 里没有提问 ${id}`);
   Object.assign(x, { status: 'answered', answer: { by: String(by), quote: String(quote), ...(option ? { option: String(option) } : {}), at: new Date().toISOString() } });
+  saveAsks(root, D, xs); return x;
+}
+/** 执行者照 owner 的答复做完了：记下做了什么（next 的 owner_answered 卡据此收掉） */
+export function followAsk(root, D, id, note) {
+  const xs = loadAsks(root, D), x = xs.find(y => y.id === id); if (!x) throw new Error(`${D} 里没有提问 ${id}`);
+  if (x.status !== 'answered') throw new Error(`${id} 还没答（${x.status}），没什么可照着做的`);
+  x.followed = { note: String(note), at: new Date().toISOString() };
   saveAsks(root, D, xs); return x;
 }
 export function withdrawAsk(root, D, id, why) {

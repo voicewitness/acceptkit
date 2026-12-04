@@ -22,6 +22,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, renameSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { hostPackRoots, USER_DIR } from './project.mjs';
 
 /** 流程里会用到的设置项。required = 这一步执行时一定会调用的动作。 */
 // scope：host = 每个宿主一份；platform = 同平台共用，宿主可以有自己的一份覆盖它。
@@ -44,10 +45,8 @@ function checkSlot(slot, platform, host) {
   return s;
 }
 
-/** 读某一份设置文件 → { path, rel, exists, state, source, commands, note } */
-export function readSetting(root, slot, platform, host = null) {
-  checkSlot(slot, platform, host);
-  const path = settingPath(root, slot, platform, host), rel = relative(root, path);
+function parseSettingFile(path, baseRoot) {
+  const rel = relative(baseRoot, path);
   if (!existsSync(path)) return { path, rel, exists: false, commands: {} };
   const text = readFileSync(path, 'utf8');
   const sections = {}; let cur = '';
@@ -68,13 +67,53 @@ export function readSetting(root, slot, platform, host = null) {
     note: (sections['说明'] || []).join('\n').trim() };
 }
 
+/** 读某一份设置文件 → { path, rel, exists, state, source, commands, note } */
+export function readSetting(root, slot, platform, host = null) {
+  checkSlot(slot, platform, host);
+  return parseSettingFile(settingPath(root, slot, platform, host), root);
+}
+
 /**
- * 这一步实际用哪份：宿主自己的优先；scope=platform 的设置没有宿主自己的就用共用的。
- * → readSetting 的结果 + own（是不是宿主自己的那份）
+ * 这一步实际用哪份（分层查找 L2 项目 > L1 宿主知识包 > L0 本机平台默认）：
+ * 1. L2 项目内宿主专属（knowledge/settings/<plat>/<host>/<slot>.md）
+ * 2. L2 项目内同平台共用（仅 scope=platform，knowledge/settings/<plat>/<slot>.md）
+ * 3. L1 宿主知识包（<hostPack>/settings/<plat>/<slot>.md 或 knowledge/settings/<plat>/<host>/<slot>.md）
+ * 4. L0 本机平台默认（仅 scope=platform，~/.config/acceptkit/settings/<plat>/<slot>.md）
+ * → readSetting 的结果 + own（是不是宿主自己的那份） + scope（project | host:<id> | user）
  */
 export function effectiveSetting(root, slot, platform, host = null) {
-  if (host) { const own = readSetting(root, slot, platform, host); if (own.exists || SLOTS[slot].scope === 'host') return { ...own, own: true }; }
-  return { ...readSetting(root, slot, platform, null), own: false };
+  checkSlot(slot, platform, host);
+  if (host) {
+    const own = readSetting(root, slot, platform, host);
+    if (own.exists) return { ...own, own: true, scope: 'project' };
+  }
+  if (SLOTS[slot].scope === 'platform') {
+    const shared = readSetting(root, slot, platform, null);
+    if (shared.exists) return { ...shared, own: false, scope: 'project' };
+  }
+  // L1 宿主知识包（按匹配 host 或全部 useHosts 查找）
+  const packs = hostPackRoots(root);
+  const ordered = host ? [...packs.filter(p => p.id === host), ...packs.filter(p => p.id !== host)] : packs;
+  for (const hp of ordered) {
+    if (host && hp.id !== host && SLOTS[slot].scope === 'host') continue;
+    const cands = [
+      join(hp.root, 'settings', platform, `${slot}.md`),
+      ...(host ? [join(hp.root, 'knowledge', 'settings', platform, host, `${slot}.md`)] : []),
+      ...(SLOTS[slot].scope === 'platform' ? [join(hp.root, 'knowledge', 'settings', platform, `${slot}.md`)] : []),
+    ];
+    for (const p of cands) {
+      const r = parseSettingFile(p, hp.root);
+      if (r.exists) return { ...r, own: SLOTS[slot].scope === 'host', scope: `host:${hp.id}` };
+    }
+  }
+  // L0 本机平台默认（仅 scope=platform，如 driver.md）
+  if (SLOTS[slot].scope === 'platform') {
+    const uPath = join(USER_DIR, 'settings', platform, `${slot}.md`);
+    const u = parseSettingFile(uPath, USER_DIR);
+    if (u.exists) return { ...u, own: false, scope: 'user' };
+  }
+  if (host && SLOTS[slot].scope === 'host') return { ...readSetting(root, slot, platform, host), own: true, scope: 'project' };
+  return { ...readSetting(root, slot, platform, null), own: false, scope: 'project' };
 }
 
 /** 写一份设置（整份覆盖）。缺必需动作就拒绝 —— 流程执行到这一步时一定会调用它们。 */
@@ -133,7 +172,7 @@ export function settingsStatus(root, config) {
     for (const [slot, s] of Object.entries(SLOTS))
       for (const p of s.platforms.filter(x => h[x])) {
         const r = effectiveSetting(root, slot, p, host);
-        out.push({ slot, platform: p, host, title: `${host} · ${PLATFORM_TITLE[p]} · ${s.title}`, step: s.step, rel: r.rel, own: r.own,
+        out.push({ slot, platform: p, host, title: `${host} · ${PLATFORM_TITLE[p]} · ${s.title}`, step: s.step, rel: r.rel, own: r.own, scope: r.scope || 'project',
           status: !r.exists ? 'missing' : r.state, actions: Object.keys(r.commands) });
       }
   return out;

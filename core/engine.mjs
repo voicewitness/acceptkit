@@ -20,7 +20,8 @@ import { checkAtRecord, addPending, reviewItems, reviewGaps, applyReview, review
          apparatusHits, logApparatus } from './evidence-gate.mjs';
 // 流水线闸（用例评审 / 阻塞当场上报 / 报告只讲过与不过）—— 见 plan-gate.mjs 头注释
 import { surfacesOfCase, loadPlan, savePlan, planPath, planCases, gateRun, checkPlan, caseFingerprints, driftedCases, approvedCases, planDelta, caseEdits, saveSnapshots, judgeSpec, judgedByCurrent,
-         raiseBlocker, readBlockers, writeBlockers, unreportedFor, closeBlockersFor, scopeFingerprint } from './plan-gate.mjs';
+         raiseBlocker, readBlockers, writeBlockers, inheritAnswers, unreportedFor, closeBlockersFor, scopeFingerprint,
+         UNCOVERED_DISPOSITIONS, normalizeUncovered, uncoveredState } from './plan-gate.mjs';
 // 平台适用性（声明 + 按操作库算）与需求登记表（需求↔用例的关系只在评审单里）
 import { runAction } from './settings.mjs';
 import { loadOps as loadOpsAt, opRecipe as opRecipeAt, doableOn } from './ops.mjs';
@@ -32,15 +33,21 @@ import * as CR from './case-review.mjs';
 import * as AG from './ask-gate.mjs';
 import { caseClarity, executedSince, CLARITY_LABEL, commandOf, CONCRETE_STEP, STRUCT_IN_TEXT, emptySlots, expandHuman, expandRefs, fillHuman } from './clarity.mjs';
 import { stepCandidates } from './step-consult.mjs';
-import { saveReviewCard, getReviewCard, saveReviewItems, latestReviewItems, listCanaries, addCanary, getMeta, setMeta } from './store/db.mjs';
-import { loadConfigSets, writeConfigSet, effectiveConfig, configDiff, ITEM_KINDS } from './configsets.mjs';
-import { evaluate as qualityOf, formatFindings, standardSummary, QUESTIONS, checkCase, splitAssert } from './case-quality.mjs';
+import { saveReviewCard, getReviewCard, saveReviewItems, latestReviewItems, listCanaries, addCanary, getMeta, setMeta, waitPidFile } from './store/db.mjs';
+import { loadConfigSets, writeConfigSet, removeConfigSet, effectiveConfig, configDiff, ITEM_KINDS } from './configsets.mjs';
+import { evaluate as qualityOf, formatFindings, standardSummary, QUESTIONS, checkCase, splitAssert, RULES as QRULES } from './case-quality.mjs';
 import { uncoveredClaims, claimWordsOf, fmtMissing } from './claims.mjs';
 import * as AS from './assess.mjs';
 import { PLATFORMS, RUNTIME_PLATFORMS, PLATFORM_LABEL, platformOfUdid, applicability, fmtApplicability, runtimePlatform, normalizePlatforms, platformValue, expectPlatforms } from './platform.mjs';
-import { loadDemands, registerDemand, demandsReferencing, demandOfRun, allPlans, planCaseSet } from './demand-registry.mjs';
-import { imageKind, ASSERT_IMAGE_KINDS, appShotsIn, setCardMarkers, assertionGaps, GAP_TEXT, reviewClaims, staticOnlyRun, viaOf } from './evidence-gate.mjs';
-import { findingProblems, parseOption, FINDING_KINDS, blockerAskProblems } from './finding-quality.mjs';
+import { loadDemands, registerDemand, demandsReferencing, demandOfRun, allPlans, planCaseSet,
+         isDemandActive, demandStatus, DEMAND_STATUS_LABEL, bindDemand, closeDemand, reopenDemand, recordHandover, removeHandover } from './demand-registry.mjs';
+import { matchDemands, locateDemandForCwd, normalizeWorktreePath, worktreePeersOf } from './demand-identity.mjs';
+import { optimizeProject } from './optimize.mjs';
+import { preDue, recordPre, preGate, resolvePreKey, verifyPreEvidence, deviceContamination, formatContamination } from './pre-check.mjs';
+import { planBatches, currentDeviceEnv } from './env-schedule.mjs';
+import { setProjectJargon, jargonHits } from './jargon.mjs';
+import { imageKind, ASSERT_IMAGE_KINDS, appShotsIn, setCardMarkers, assertionGaps, GAP_TEXT, reviewClaims, staticOnlyRun, viaOf, nonUiRead } from './evidence-gate.mjs';
+import { findingProblems, parseOption, FINDING_KINDS, OWNER_REASONS, blockerAskProblems } from './finding-quality.mjs';
 import { shotPlaybook, shotNudge } from './shot-guide.mjs';
 import { decodePng, blankness, blankVerdict, judgeShot, BLANK_REFUSE } from './shot-check.mjs';
 import { scopesOf, validateScope, parseBuild, judge } from './version-scope.mjs';
@@ -52,16 +59,20 @@ import { consultFor } from './evidence-consult.mjs';
 import { formatCards, deviceCard as cardDevice, deviceAttentionCard as cardDeviceAttention, deviceNeededCard as cardDeviceNeeded,
          expectCard, stepCard, shotCard, shotSummary, findingStateCard, planStateCard, blockerStateCard, reportCard, reviewPackCard,
          reviewDueCard, rejectedCard } from './cards.mjs';
-import { findDef, unknownFlags, pageText, pageList } from './protocol.mjs';
+import { findDef, unknownFlags, pageText, pageList, COMMANDS as PROTO_COMMANDS } from './protocol.mjs';
 import { format } from 'node:util';
+import * as SCOPE from './scope.mjs';
+import * as RK from './research-knowledge.mjs';
+import { addConfig, removeConfig } from './config-edit.mjs';
 import { loadRounds, saveRounds, repoSnapshot, changedFiles, deriveHistory, resolveState, demandRecords, roundMembers, recordTime } from './rounds.mjs';
 import { loadProject, REPO_ROOT, readUserConfig, readConfig, USER_CONFIG } from './project.mjs';
 import { syncIosNames, renameAvd, nameFor, baseName, AVD_NAME } from './device-names.mjs';
-import { smokeCase, smokeCaseId, smokeSpec, hostChecks, androidChecks } from './smoke.mjs';
+import { smokeCase, smokeCaseId, smokeSpec, smokeState, hostChecks, androidChecks } from './smoke.mjs';
 import { loadLeases as dbLoadLeases, saveLeases as dbSaveLeases, LeaseConflict, recordApproval, loadQualityBaseline, saveAssessment, latestAssessment, upsertSuggestion, settleMissingSuggestions, decideSuggestion, setSuggestionRetro, listSuggestions, getSuggestion } from './store/db.mjs';
 import { mask, maskDeep } from './secrets.mjs';
 // Android 设备载体：身份（AVD 名）↔ 地址（adb serial）、状态五问、能力读取 —— 见 skill/devices.md
 import * as ANDROID from '../adapters/android/device.mjs';
+import { portOwnerSim, portNotOf } from './port-owner.mjs';
 import { pickScreen, placeOn, applyDevicePref } from './display.mjs';
 
 const PROJ = await loadProject();
@@ -70,6 +81,12 @@ if (!PROJ.root) { console.error('acceptkit: 找不到项目 —— 用 --project
 const ROOT = PROJ.root;
 const PACK = PROJ.pack;
 const CFG = PROJ.config;
+setProjectJargon(CFG.quality?.jargon);
+// 评审单里给 owner 看的文字（改动面说明、修订理由、移出理由……）写进去之前过行话清单（core/jargon.mjs），和用例正文同一份
+function plainOrDie(label, text) {
+  const h = jargonHits(text); if (!h.length) return;
+  die(`「${label}」里有「${h[0].term}」这种说法，owner 在看板上读不懂 —— ${h[0].say}（项目行话登记在配置 quality.jargon）`);
+}
 const CASES = join(ROOT, 'cases');
 const RUNS = join(ROOT, 'runs');
 // na = 版本不适用：用例本身没错，只是从某个组件版本起这条断言测的东西不存在了。
@@ -105,8 +122,9 @@ const die = m => { if (JSON_MODE) throw new Refused(m); console.error('acceptkit
 // decide 的 --by 是拍板的人；写成执行者自己就是自签（曾有执行者 decide --by executor 按默认落定）
 const SELF_DECIDER = /^\s*(executor|agent|claude|codex|assistant|bot)\b|^\s*(执行者|自己|我\s*$)/i;
 const KNOWN_FLAGS = new Set([
-  'add-node','canary-add','max','config-unset','no-config-unset','capture','remove-expect','remove-node','move-under','precondition-set','precondition-rm','how','because-from','because-step','because-input','role','demand-ref','reads','via','why-not-ui','kind','config','no-config','add-expect','assert','observe-op','checks','twin-of','steps','apply','see','say','param','op-id','to-op','human','unexecutable','item','replace','question','context','not-mine','propose','adopt','reject','repo','node','real','how','prep','catches',
-  'demand','demand-title','if-due','run','session','title','case','expect','status','actual','actual-file',
+  'no-code',
+  'clear-params','covers','mock','scope','real-twin','waive','danger','confirm','add-node','canary-add','max','config-unset','no-config-unset','capture','remove-expect','remove-node','move-under','precondition-set','precondition-rm','how','because-from','because-step','because-input','role','demand-ref','reads','via','why-not-ui','kind','config','no-config','add-expect','assert','observe-op','checks','twin-of','steps','apply','see','say','param','op-id','to-op','human','unexecutable','item','replace','question','context','not-mine','propose','adopt','reject','repo','node','real','how','prep','catches',
+  'demand','demand-title','if-due','timeout','run','session','title','case','expect','status','actual','actual-file',
   'evidence','quote','reset-quotes','supersede','note','finding','step','blocked-kind','unlock','since',
   'review-note','by','verdict','item','next','all','list','count','regen-case','record','set','source',
   'raise','ack','answer','backfill','resolve','by-me','skip-plan-gate','id','text','what','detail','kind',
@@ -114,13 +132,15 @@ const KNOWN_FLAGS = new Set([
   'from-file','force','json','limit','offset','grep','yes','dry-run','try','parallel','prev','tag','why','desc',
   'surface','host','origin','demand-desc','allow-page','port','allow-obscured','include-probes','label',
   'reuse','new','ops','change','risk','covered','uncovered','cost','suggest','what','detail','settle',
-  'pack','prune','apply','walk','walk-done','seen','notes','todo','reopen',
+  'pack','prune','apply','walk','walk-done','seen','notes','todo','reopen','only',
   // 装置故障（取证手段自己坏了）：分类 / 登记 / 字面量读数放行
   'failure-of','fix','where','allow-literal',
   // 执行者收口 finding（plan settle）
   'ref','undo',
   // finding 写给 owner 拍板的四件事（core/finding-quality.mjs）
-  'impact','option','recommend',
+  'impact','option','recommend','choice','executable','pin','fail',
+  // 过期用例替代 / 退役闭环
+  'replaces','replaced-by','retire','unretire',
   // 端上 run 记 fail 却拍不了 app 截图时的理由（有效截图规则）
   'allow-no-shot',
   // 需求执行轮
@@ -131,6 +151,13 @@ const KNOWN_FLAGS = new Set([
   'tenant', 'url', 'web',
   // 选设备的能力要求（device pick / acquire）
   'need', 'approved-by',
+  // 结构化未覆盖（plan uncovered）与手记原因（record --why-manual）
+  'disposition', 'accept', 'rm', 'why-manual',
+  // 需求生命周期、worktree/外部标识绑定与防分裂强确认
+  'supersedes', 'superseded-by', 'confirm-new-demand', 'worktree', 'target', 'cwd',
+  'for', 'finish', 'confirm-drop', 'reject-drop',
+  // 全量环境前提核对与按环境分批执行
+  'base', 'cfg', 'override', 'check', 'match', 'override-file', 'open',
 ]);
 // 平台不适用的 na 只由 observe 的平台分流写入。用 Symbol 做键：命令行解析只产出字符串键，
 // 造不出它，所以手工 record 绕不过版本范围闸。
@@ -464,18 +491,283 @@ function cmdCases() {
   console.log('（用例 = 资产；一条用例可被多条需求的评审单引用；run = 一次为某条需求做的执行。）');
 }
 
-function cmdDemands() {
+function cmdDemands({ opt = {} } = {}) {
   const ds = knownDemands(); const plans = allPlans(ROOT);
   if (!ds.size && !plans.length) { console.log('（还没有任何需求；acceptkit plan new <D-id> --title "…" 建第一条）'); return; }
-  console.log('现有需求（需求登记表 + 评审单）：');
-  const ids = new Set([...ds.keys(), ...plans.map(p => p.demand)]);
-  for (const id of [...ids].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))) {
-    const p = plans.find(x => x.demand === id);
+  const ids = [...new Set([...ds.keys(), ...plans.map(p => p.demand)])].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const showAll = !!opt.all;
+  const active = [], archived = [];
+  for (const id of ids) {
+    const d = ds.get(id);
+    (isDemandActive(d) ? active : archived).push(id);
+  }
+  const fmt = id => {
+    const d = ds.get(id), p = plans.find(x => x.demand === id);
     const n = p ? planCaseSet(p).size : 0;
-    const st = !p ? '无评审单' : p.approved_at ? `已批准 v${p.revision}` : `未批准 v${p.revision}`;
-    console.log(`  ${id.padEnd(6)} ${String(n).padStart(2)} 个用例  ${st.padEnd(9)} ${p?.platform ? `[${p.platform}] ` : ''}${ds.get(id)?.title || p?.title || ''}`);
+    const pst = !p ? '无评审单' : p.approved_at ? `已批准 v${p.revision}` : `未批准 v${p.revision}`;
+    const dst = demandStatus(d);
+    const tag = dst === 'active' ? '' : `[${DEMAND_STATUS_LABEL[dst] || dst}${d?.superseded_by ? ` → ${d.superseded_by}` : ''}] `;
+    return `  ${id.padEnd(6)} ${String(n).padStart(2)} 个用例  ${pst.padEnd(9)} ${p?.platform ? `[${p.platform}] ` : ''}${tag}${d?.title || p?.title || ''}`;
+  };
+  console.log(`进行中的需求（${active.length}）：`);
+  for (const id of active) console.log(fmt(id));
+  if (archived.length) {
+    if (showAll) {
+      console.log(`\n已归档的需求（${archived.length}）：`);
+      for (const id of archived) console.log(fmt(id));
+    } else {
+      console.log(`\n（另有 ${archived.length} 条已结案 / 已接替 / 已取消的需求，加 --all 查看；体检：acceptkit demand audit）`);
+    }
   }
   console.log('\n需求↔用例的关系只在评审单里：acceptkit plan add-case <D> --surface <S> --reuse a,b / --new c');
+}
+
+// 需求生命周期与身份绑定：locate / bind / close / reopen / handover / audit
+async function cmdDemand({ pos, opt }) {
+  const sub = pos[0] || die('用法：acceptkit demand <locate|bind|close|reopen|handover|audit> [需求] [...]');
+
+  const emit = obj => { if (JSON_MODE) return obj; console.log(JSON.stringify(obj, null, 2)); };
+
+  if (sub === 'locate') {
+    const repoList = asList(opt.repo).map(x => { const [name, ...q] = String(x).split('='); return q.length ? { name, path: q.join('=') } : { name: '', path: name }; }).filter(r => r.path);
+    const res = await locateDemandForCwd(ROOT, {
+      cwd: opt.cwd ? String(opt.cwd) : process.cwd(),
+      repos: repoList,
+      worktrees: asList(opt.worktree),
+      refs: asList(opt.ref),
+      platform: opt.platform ? String(opt.platform) : null,
+      title: opt.title ? String(opt.title) : '',
+      pack: PACK,
+      cfg: CFG,
+      userCfg: readUserConfig(),
+      helpers: HELPERS,
+    });
+    if (opt.json || JSON_MODE) return emit({ kind: 'demand_locate', ...res });
+    for (const w of res.warnings) console.error(`⚠️  ${w}`);
+    if (!res.matches.length) {
+      console.log(`未匹配到已有需求（worktrees: ${res.worktrees.join('、') || '无'}${res.refs.length ? `；refs: ${res.refs.join('、')}` : ''}）`);
+      return;
+    }
+    console.log(`匹配到 ${res.matches.length} 条需求（进行中 ${res.activeMatches.length} / 历史 ${res.historicalMatches.length}）：`);
+    for (const m of res.matches) {
+      const st = DEMAND_STATUS_LABEL[m.status] || m.status;
+      console.log(`  ${m.active ? '●' : '○'} ${m.id.padEnd(6)} [${st}${m.superseded_by ? ` → ${m.superseded_by}` : ''}] ${m.title}`);
+      console.log(`           匹配依据：${m.reasons.join('；')}`);
+    }
+    return;
+  }
+
+  if (sub === 'bind') {
+    const D = String(pos[1] || die('用法：acceptkit demand bind <需求> [--worktree <路径>...] [--ref <外部标识>...]'));
+    const wts = asList(opt.worktree).map(normalizeWorktreePath).filter(Boolean);
+    const refs = asList(opt.ref);
+    if (!wts.length && !refs.length) die('至少给一个 --worktree <路径> 或 --ref <外部标识>');
+    const plan = loadPlan(ROOT, D);
+    if (!knownDemands().has(D) && !plan) die(`没有需求 ${D}`);
+    const cur = bindDemand(ROOT, D, { worktrees: wts, refs, title: plan?.title || D });
+    if (opt.json || JSON_MODE) return emit({ kind: 'demand_bind', demand: D, worktrees: cur.worktrees || [], refs: cur.refs || [] });
+    console.log(`✓ ${D} 已绑定：worktrees=[${(cur.worktrees || []).join(', ')}] refs=[${(cur.refs || []).join(', ')}]`);
+    return;
+  }
+
+  if (sub === 'close') {
+    const D = String(pos[1] || die('用法：acceptkit demand close <需求> --status completed|superseded|cancelled [--superseded-by <新需求>] [--by <确认人>] --why "<理由>"'));
+    const st = String(opt.status || '');
+    if (!['completed', 'superseded', 'cancelled'].includes(st)) die('--status 只能是 completed | superseded | cancelled');
+    const supBy = opt['superseded-by'] ? String(opt['superseded-by']) : null;
+    if (st === 'superseded') {
+      if (!supBy) die('关闭为 superseded 必须给 --superseded-by <接替它的需求>');
+      if (!knownDemands().has(supBy) && !loadPlan(ROOT, supBy)) die(`接替需求 ${supBy} 不存在`);
+    }
+    const why = String(opt.why || opt.quote || '').trim();
+    if (why.length < 4) die('关闭需求必须给 --why "<理由>"（至少 4 个字）');
+    const by = opt.by ? String(opt.by).trim() : null;
+    const plan = loadPlan(ROOT, D);
+    if (!knownDemands().has(D) && !plan) die(`没有需求 ${D}`);
+    const cur = closeDemand(ROOT, D, { status: st, by, why, supersededBy: supBy, title: plan?.title || D });
+    if (st === 'superseded' && supBy) {
+      const nextPlan = loadPlan(ROOT, supBy);
+      if (nextPlan && !nextPlan.supersedes) { nextPlan.supersedes = D; savePlan(ROOT, nextPlan); }
+      registerDemand(ROOT, { id: supBy, title: nextPlan?.title || supBy, supersedes: D });
+    }
+    if (opt.json || JSON_MODE) return emit({ kind: 'demand_close', demand: D, status: cur.status, superseded_by: cur.superseded_by || null, close_why: cur.close_why || '' });
+    console.log(`✓ 需求 ${D} 已关闭（${DEMAND_STATUS_LABEL[cur.status]}${cur.superseded_by ? ` → ${cur.superseded_by}` : ''}）：${cur.close_why}`);
+    return;
+  }
+
+  if (sub === 'reopen') {
+    const D = String(pos[1] || die('用法：acceptkit demand reopen <需求> --why "<理由>"'));
+    const why = String(opt.why || opt.quote || '').trim();
+    if (why.length < 4) die('重开需求必须给 --why "<理由>"（至少 4 个字）');
+    const cur = reopenDemand(ROOT, D, { by: opt.by ? String(opt.by) : null, why });
+    if (opt.json || JSON_MODE) return emit({ kind: 'demand_reopen', demand: D, status: cur.status });
+    console.log(`✓ 需求 ${D} 已重新打开（active）：${why}`);
+    return;
+  }
+
+  if (sub === 'handover') {
+    const oldD = String(pos[1] || die('用法：acceptkit demand handover <旧需求> [--for <接替需求>] --case <用例> --action carried|retired|dropped [--target <新用例>] --why "<理由>"'));
+    const dMeta0 = knownDemands().get(oldD);
+    const oldPlan = loadPlan(ROOT, oldD);
+    const successor = opt.for ? String(opt.for).trim() : (dMeta0?.superseded_by || worktreePeersOf(ROOT, oldD).find(p => p.relation === 'newer')?.id || null);
+
+    // 尝试自动收口：当旧需求仍活跃且所有未退役旧用例都已落账（且所有 dropped 均已经 owner 确认）时，工具自动把旧需求收口为 superseded，全程无需 owner 手动点按钮
+    const tryAutoClose = () => {
+      if (!successor) return false;
+      const latestMeta = knownDemands().get(oldD);
+      if (latestMeta && !isDemandActive(latestMeta)) return false;
+      const nextPlan = loadPlan(ROOT, successor);
+      const nextCases = nextPlan ? planCases(nextPlan) : new Set();
+      const hoByCase = new Map((latestMeta?.handover || []).map(x => [x.case, x]));
+      const oldActive = oldPlan ? [...planCases(oldPlan)].filter(n => !nextCases.has(n) && !tryLoadCase(n)?.retired) : [];
+      const allAccounted = oldActive.every(n => {
+        const h = hoByCase.get(n);
+        return h && (h.action === 'carried' || h.action === 'retired' || (h.action === 'dropped' && !!h.approved_by));
+      });
+      if (!allAccounted) return false;
+      closeDemand(ROOT, oldD, {
+        status: 'superseded',
+        by: opt.by ? String(opt.by) : 'acceptkit',
+        why: `已由 ${successor} 自动完成覆盖对账并收口（无未批准的覆盖缩水）`,
+        supersededBy: successor,
+        title: oldPlan?.title || latestMeta?.title || oldD,
+      });
+      if (nextPlan && !nextPlan.supersedes) { nextPlan.supersedes = oldD; savePlan(ROOT, nextPlan); }
+      registerDemand(ROOT, { id: successor, title: nextPlan?.title || successor, supersedes: oldD });
+      return true;
+    };
+
+    // 空旧单（无未退役旧用例）直接收口
+    if (opt.finish) {
+      if (!successor) die('--finish 需要指定接替需求 --for <新需求>');
+      const closed = tryAutoClose();
+      if (!closed) die(`${oldD} 还有未落账的旧用例或待 owner 确认的放弃项，暂不能自动收口`);
+      if (opt.json || JSON_MODE) return emit({ kind: 'demand_handover', demand: oldD, auto_closed: true, superseded_by: successor });
+      console.log(`✓ ${oldD} 已自动收口为「已被 ${successor} 接替」，无需打扰 owner`);
+      return;
+    }
+
+    const caseName = String(opt.case || die('缺 --case <旧用例名>'));
+
+    // owner 拍板某条 dropped 用例（同意放弃 / 退回补进新需求）
+    if (opt['confirm-drop'] || opt['reject-drop']) {
+      const by = String(opt.by || '').trim();
+      const quote = String(opt.quote || opt.why || '').trim();
+      if (!by || SELF_DECIDER.test(by)) die('确认/拒绝放弃必须由 owner 拍板：--by "<owner>" --quote "<原话>"');
+      if (quote.length < 4) die('需要写明原话：--quote "<原话>"');
+      if (opt['reject-drop']) {
+        removeHandover(ROOT, oldD, caseName);
+        if (opt.json || JSON_MODE) return emit({ kind: 'demand_handover', demand: oldD, case: caseName, rejected_drop: true });
+        console.log(`↩ 已退回 ${oldD}/${caseName} 的放弃建议（${by}：${quote}），执行者需把对应验证补进 ${successor || '当前需求'} 或重新对账`);
+        return;
+      }
+      const prev = (dMeta0?.handover || []).find(x => x.case === caseName);
+      const cur = recordHandover(ROOT, oldD, {
+        case: caseName,
+        action: 'dropped',
+        why: prev?.why || quote,
+        approved_by: by,
+        approved_quote: quote,
+        approved_at: new Date().toISOString(),
+      });
+      const autoClosed = tryAutoClose();
+      if (opt.json || JSON_MODE) return emit({ kind: 'demand_handover', demand: oldD, case: caseName, action: 'dropped', approved_by: by, auto_closed: autoClosed, superseded_by: autoClosed ? successor : null, handover: cur.handover });
+      console.log(`✓ ${by} 已确认放弃 ${oldD}/${caseName}（${quote}）${autoClosed ? `；${oldD} 已全部收口并自动归档为由 ${successor} 接替` : ''}`);
+      return;
+    }
+
+    const action = String(opt.action || '');
+    if (!['carried', 'retired', 'dropped'].includes(action)) die('--action 只能是 carried（由新用例承接）| retired（已过时，同步退役资产）| dropped（明确不再验，需 owner 确认）');
+    const why = String(opt.why || '').trim();
+    if (why.length < 4) die('交接必须写 --why "<理由>"');
+    const target = opt.target ? String(opt.target).trim() : null;
+    if (action === 'carried') {
+      if (!target) die('--action carried 必须给 --target <承接用例名>（或 <新需求>/<用例名>）');
+      const targetCase = target.includes('/') ? target.split('/').pop() : target;
+      if (successor) {
+        const np = loadPlan(ROOT, successor);
+        if (np && !planCases(np).has(targetCase)) die(`--target ${targetCase} 不在接替需求 ${successor} 的评审单里`);
+      }
+    }
+    const cur = recordHandover(ROOT, oldD, { case: caseName, action, target, why });
+    // retired 同步退役旧用例资产，防止后续需求误复用
+    if (action === 'retired') {
+      const cf = casePath(caseName);
+      if (existsSync(cf)) {
+        const c = JSON.parse(readFileSync(cf, 'utf8'));
+        c.retired = { at: new Date().toISOString(), why, ...(target ? { replaced_by: target } : {}), from_demand: oldD };
+        writeFileSync(cf, JSON.stringify(c, null, 2) + '\n');
+      }
+    }
+    const autoClosed = tryAutoClose();
+    if (opt.json || JSON_MODE) return emit({ kind: 'demand_handover', demand: oldD, case: caseName, action, target, auto_closed: autoClosed, superseded_by: autoClosed ? successor : null, handover: cur.handover });
+    console.log(`✓ 已登记 ${oldD}/${caseName} 交接去向：${action}${target ? ` → ${target}` : ''}（${why}）${action === 'retired' ? '；旧用例资产已标记 retired' : ''}${autoClosed ? `\n↻ ${oldD} 的全部旧用例已完成无缩水对账，已自动收口归档为「已被 ${successor} 接替」` : action === 'dropped' ? `\n⏳ 放弃旧用例属于缩范围，已自动转成 ${successor || '当前需求'} 的待确认项交 owner 拍板` : ''}`);
+    return;
+  }
+
+  if (sub === 'audit') {
+    const dm = knownDemands();
+    const plans = allPlans(ROOT);
+    const items = [];
+    for (const p of plans) {
+      const d = dm.get(p.demand);
+      if (!isDemandActive(d)) continue;
+      let cards = [];
+      try { cards = nextCards(ROOT, p.demand, { planErrors: () => [] }); } catch { /* 忽略损坏单 */ }
+      const peers = worktreePeersOf(ROOT, p.demand, { demandsMap: dm, plans });
+      const stalled = cards.filter(c => c.kind === 'stalled').length;
+      const attn = cards.filter(c => c.kind === 'attention').length;
+      const exec = cards.length - attn;
+      const flags = [];
+      if (peers.length) flags.push(`同 worktree/外部标识另有活跃需求：${peers.map(x => x.id).join('、')}`);
+      if (!cards.length) flags.push('队列已清零，可结案（completed）');
+      else if (stalled) flags.push(`存在 ${stalled} 条停滞运行`);
+      if (flags.length) items.push({ demand: p.demand, title: d?.title || p.title || p.demand, approved: !!p.approved_at, attn, exec, stalled, peers: peers.map(x => x.id), flags });
+    }
+    if (opt.json || JSON_MODE) return emit({ kind: 'demand_audit', total_active: plans.filter(p => isDemandActive(dm.get(p.demand))).length, items });
+    console.log(`需求体检：发现 ${items.length} 条活跃需求值得关注`);
+    for (const it of items) {
+      console.log(`  · ${it.demand.padEnd(8)} ${it.title.slice(0, 48)}`);
+      for (const f of it.flags) console.log(`      - ${f}`);
+    }
+    return;
+  }
+
+  if (sub === 'optimize') {
+    const targetDemand = pos[1] ? String(pos[1]).trim() : null;
+    const res = await optimizeProject(ROOT, {
+      demand: targetDemand,
+      force: !!opt.force,
+      dryRun: !!opt['dry-run'],
+      semantic: !opt['no-semantic'],
+      blockers: !opt['no-blockers'],
+    });
+    if (opt.json || JSON_MODE) return emit({ kind: 'demand_optimize', ...res });
+    if (!res.deterministic.length && !res.semantic.length && !(res.blockers || []).length) {
+      console.log('✓ 没有待自动整理的内部状态');
+      return;
+    }
+    for (const d of res.deterministic) {
+      if (d.carriedByReplaces || d.autoClosed) {
+        console.log(`✓ [确定性收敛] ${d.oldD} → ${d.newD}：自动替换 ${d.carriedByReplaces} 条${d.autoClosed ? '，已自动归档' : ''}`);
+      }
+    }
+    for (const s of res.semantic) {
+      if (s.skipped) console.log(`⏭️  [跳过] ${s.oldD} → ${s.newD}（${s.skipped}）`);
+      else if (s.dryRun) console.log(`🔍 [dry-run] ${s.oldD} → ${s.newD}：待比对 ${s.unaccounted.length} 条旧用例（宿主：${s.host || '未检测到'}）`);
+      else if (!s.ok) console.log(`✗ [失败] ${s.oldD} → ${s.newD}：${s.error}`);
+      else console.log(`✓ [自动对账] ${s.oldD} → ${s.newD}（${s.host}）：落账 ${s.applied.length} 条，拟放弃 ${s.droppedCount} 条${s.autoClosed ? ' → 已自动归档' : s.droppedCount ? ` → 已转 ${s.newD} 请 owner 拍板` : ''}`);
+    }
+    for (const b of res.blockers || []) {
+      if (b.skipped) console.log(`⏭️  [阻塞跳过] ${b.demand}（${b.skipped}）`);
+      else if (b.dryRun) console.log(`🔍 [阻塞 dry-run] ${b.demand}：待分流 ${b.groups} 组阻塞（宿主：${b.host || '未检测到'}）`);
+      else if (!b.ok) console.log(`✗ [阻塞分流失败] ${b.demand}：${b.error}`);
+      else console.log(`✓ [阻塞分流] ${b.demand}（${b.host}）：升级为 owner 决策 ${b.escalated.length} 组${b.rejected?.length ? `，驳回不合格草稿 ${b.rejected.length} 组` : ''}`);
+    }
+    return;
+  }
+
+  die('用法：acceptkit demand <locate|bind|close|reopen|handover|audit|optimize> [需求] [...]');
 }
 
 // 从命令行解析 demand；已知 id 可只给 id（自动补 title/desc）。缺失即报错并给出可用 id 列表。
@@ -841,10 +1133,18 @@ function cmdRegress({ pos }) {
       console.log(`📌 session 需求已登记（sessions.json）：${reg[session].demand.title}`);
     }
   }
-  console.log(`🔁 回归轮 ${session}：${demandId} 下 ${cases.length} 条用例资产各建一轮（规格原样生效）`);
-  for (const c of cases) {
-    const { run, runSeq, expects } = createRun(c, { session, demand: demandId });
-    console.log(`   ▶️  ${c.case.padEnd(34)} → ${run}（第 ${runSeq} 次跑，${expects} 断言待记录）`);
+  const cfgSets = loadConfigSets(ROOT);
+  const currentEnv = currentDeviceEnv(ROOT, demandId, cfgSets, CFG);
+  const bp = planBatches(cases, { cfgSets, cfg: CFG, currentEnv, planOrder: cases.map(c => c.case) });
+  const caseById = new Map(cases.map(c => [c.case, c]));
+  console.log(`🔁 回归轮 ${session}：${demandId} 下 ${cases.length} 条用例资产按环境分 ${bp.summary.batch_count} 批建轮${bp.summary.saved_pct > 0 ? `（预计减少 ${bp.summary.saved_pct}% 环境切换代价）` : ''}`);
+  for (const b of bp.batches) {
+    if (bp.batches.length > 1) console.log(`\n   ── ${b.id}：${b.label}（${b.size} 条${b.switch_from_prev.diff.length ? `；切换：${b.switch_from_prev.diff.join('、')}` : ''}）`);
+    for (const cid of b.cases) {
+      const c = caseById.get(cid);
+      const { run, runSeq, expects } = createRun(c, { session, demand: demandId });
+      console.log(`   ▶️  ${c.case.padEnd(34)} → ${run}（第 ${runSeq} 次跑，${expects} 断言待记录）`);
+    }
   }
   console.log(`\n   同一 session=看板一行。接下来（回归轮规则）：能跑的按原规格跑并逐条 record；`);
   console.log(`   跑不了的**逐断言** record --status blocked --blocked-kind capability|dependency，`);
@@ -989,6 +1289,12 @@ function cmdRecord({ pos, opt: given }) {
       console.log(`  ➕ 断言 ${id} 系 case 新增，已同步进本 run`);
     } else die(`断言 ${id} 不在该用例里（run=${run}）——先把它加进 case 文件`);
   }
+  // 前提与环境核对闸（core/pre-check.mjs）：pass / fail 要在核过前提、被测物标识、基线环境与生效配置集的设备状态上判
+  if (status === 'pass' || status === 'fail') {
+    const c0 = loadCase(r.case_ref || r.case), e0 = allExpects(c0).find(x => x.id === id);
+    const why = preGate(runDir(run), r, c0, run, e0?.role, { expectId: id, cfg: CFG, cfgSets: loadConfigSets(ROOT) });
+    if (why) die(`拒绝写入 ${id}：${why}`);
+  }
   const cur = r.results[id];
   const prev = { status: cur.status, actual: cur.actual };
   // ── 适用版本范围闸 ────────────────────────────────────────────────────────
@@ -1107,6 +1413,11 @@ function cmdRecord({ pos, opt: given }) {
   if (opt['reset-quotes']) { delete cur.quotes; console.log('   ↩︎ 已清空旧 quotes（证据换过，旧引用不再成立）'); }
   if (quotes.length) cur.quotes = [...new Set([...(cur.quotes || []), ...quotes])];
   if (opt.finding) cur.finding = String(opt.finding);
+  if (opt['why-manual'] !== undefined) {
+    const wm = String(opt['why-manual']);
+    if (!['no_recipe_yet', 'inherently_manual'].includes(wm)) die(`--why-manual 只能是 no_recipe_yet | inherently_manual（写了 ${wm}）`);
+    cur.why_manual = wm;
+  }
   classifyFailure({ run, r, scope: id, slot: cur, text: cur.actual || '', status, opt });
   // 复核挂在「这份证据能不能证明这条判定」上 —— 判定或 actual 变了，旧的复核结论就不再成立
   let pend = [];
@@ -1187,8 +1498,14 @@ function cmdRecord({ pos, opt: given }) {
     }
     // 闸 3：阻塞**当场**登记并提示上报，不许攒到报告里
     // （没测试完成，包括因为某个原因没测试完成，都应该在执行期当场提出来）。
+    // 先查项目/宿主知识里是否已有 #executor-owns 自解路径：有则当场拒收，避免绕过 ask 闸把已知自解问题直接记成外部依赖阻塞抛给 owner。
     const cse = loadCase(r.case_ref || r.case);
     const runDemand = demandOfRun(ROOT, r, cse);
+    if (String(kind) === 'dependency') {
+      const g = AG.askCheck(ROOT, runDemand, `${cur.actual || ''} ${opt.unlock || ''}`, { notMine: opt['not-mine'], rulesOnly: true });
+      if (!g.ok) die(`${id}=blocked 命中已有自解规则，不该直接记外部依赖阻塞：${g.msg}`);
+      if (g.overrode) cur.not_mine = String(opt['not-mine']);
+    }
     const b = raiseBlocker(ROOT, { demand: runDemand, run, caseName: r.case, expect: id,
       kind: String(kind), text: cur.actual || '', unlock: opt.unlock ? String(opt.unlock) : '' });
     if (b && !b.reported) {
@@ -1563,28 +1880,6 @@ const ATTEMPT_WORDS = {
   channel_failure: '观测没拿到判据：修通道再观测',
 };
 
-// 端口 → 监听它的 app 进程属于哪台模拟器。多台模拟器同时跑被测 App 时各占一个端口，
-// 连错端口读到的是别人那台的诊断数据，而且看起来和正常结果一模一样。
-// 一个端口可能有好几个进程在听（IPv4 / IPv6、端口复用），只看第一行会放过「别人那台也在听」。全部列出来，
-// 只有一个、且是这台，才算这台的端口。不在模拟器里的进程记成 pid:<n>。
-function portOwnerSims(port) {
-  if (!/^\d+$/.test(String(port))) return [];
-  const l = spawnSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN'], { encoding: 'utf8' }).stdout || '';
-  const pids = [...new Set(l.split('\n').slice(1).map(x => x.trim().split(/\s+/)[1]).filter(Boolean))];
-  return [...new Set(pids.map(pid => {
-    const cmd = spawnSync('ps', ['-o', 'command=', '-p', pid], { encoding: 'utf8' }).stdout || '';
-    return /Devices\/([0-9A-F-]{36})\//.exec(cmd)?.[1] || `pid:${pid}`;
-  }))];
-}
-function portOwnerSim(port) { const o = portOwnerSims(port); return o.length === 1 && !o[0].startsWith('pid:') ? o[0] : null; }
-/** 端口不是（只是）这台模拟器的 → 说明；是 → null */
-function portNotOf(port, udid) {
-  const o = portOwnerSims(port);
-  if (!o.length) return `端口 ${port || '(空)'} 没有 app 在监听，不是本 run 占用的 ${udid}`;
-  if (o.length === 1 && o[0] === udid) return null;
-  return `端口 ${port} 在 ${o.join(' / ')} 上监听，不是（只是）本 run 占用的 ${udid}：连上去读到的可能是别人那台的画面`;
-}
-
 // UI 观测通道：截图不是独立动作，是观测的副产品。
 // 按配方的 steps 把 app 导航到能看见判据的页面（诊断控制台的决策明细等），抓一次 UI 层级，
 // 读出画面上的文本 → 按 read 规则抠值 → 同一刻截图。图、读到的文本、判定来自同一个动作，
@@ -1633,8 +1928,9 @@ function execObserveUI(recipe, params, dir, udid, ctx = {}) {
   if (android && !udid) return { error: 'Android 的 UI 通道要本 run 占着的设备：先 acceptkit device acquire --run <运行>' };
   let port = android ? '' : resolvePort(recipe, udid, ctx);
   if (udid && !android) { const bad = portNotOf(port, udid); if (bad) return { error: bad }; }
-  const sim = udid || portOwnerSim(port);
-  if (!sim) return { error: `端口 ${port} 没有 app 在监听，UI 通道无法导航` };
+  // 没占设备就按端口认设备 = 谁在这个端口上就读谁：同机两台模拟器时读到的是别人那台。iOS 也和 Android 一样先占设备
+  if (!udid) return { error: `${android ? 'Android' : 'iOS'} 的 UI 通道要本 run 占着的设备：先 acceptkit device acquire --run <运行>（不按端口猜是哪台）` };
+  const sim = udid;
   const adb = android ? `${adbPath()} -s ${sim}` : '';
   //  步骤间传值：一步可以 `capture: {名字: "正则"}` 把自己的输出抓进 vars，
   //  后面的步骤用 `{var.名字}` 引用。为什么需要：
@@ -1663,7 +1959,9 @@ function execObserveUI(recipe, params, dir, udid, ctx = {}) {
       if (!m) return { error: `步骤「${st.do}」的 capture「${k}」没抓到（正则 ${re}）—— 抓不到就别往下走，否则后面锁定的是别人的决策\n   命令：${cmd.slice(0, 300)}\n   输出末尾：${out.trim().slice(-400) || '（无输出）'}`, raw: ran.join('\n') };
       vars[k] = m.length > 1 ? m[1] : m[0];
     }
-    ran.push(`$ ${cmd}\n${out.trim().slice(0, 20000)}`);   // 步骤输出就是自证（装包时刻 / pid / 采样），别截短（截太短会把 pid 与采样信息丢掉）
+    ran.push(`$ ${cmd}\n${out.trim().slice(0, 20000)}`);
+    // 步骤跑的那几秒里端口可能换到另一台（老通道端口在两台模拟器间来回换）：连之前核过不够，跑完再核一次，中途换了主人这一步就不算数
+    if (!android && /\{port\}/.test(st.cmd) && !/--relaunch|launch\b/.test(cmd)) { const bad = portNotOf(port, sim); if (bad) return { error: `步骤「${st.do}」跑的时候端口换了主人：${bad}`, raw: ran.join('\n') }; }   // 步骤输出就是自证（装包时刻 / pid / 采样），别截短（截太短会把 pid 与采样信息丢掉）
     if (x.status !== 0 && !st.ignore_failure) return { error: `步骤「${st.do}」失败（exit ${x.status}）：${cmd}\n${(x.stderr || x.stdout || '').slice(0, 300)}`, raw: ran.join('\n') };
     if (st.settle_ms) spawnSync('sleep', [String(st.settle_ms / 1000)]);
   }
@@ -1674,6 +1972,7 @@ function execObserveUI(recipe, params, dir, udid, ctx = {}) {
   if (!android) { const bad = portNotOf(port, sim); if (bad) return { error: `读画面前：${bad}`, raw: ran.join('\n') }; }
   const h = android ? androidScreen(adb) : fetchHierarchy(port);
   if (h.unknown) return { error: `导航完了但拿不到 UI 层级：${h.reason}`, raw: ran.join('\n') };
+  // 抓树前后各核一次。仍有的缺口：抓树那几秒里端口换到别台又换回来，两次都核得过 —— 项目侧要靠选端口时不用会换台的通道来堵
   if (!android) { const bad = portNotOf(port, sim); if (bad) return { error: `读画面时端口换了主人：${bad}`, raw: ran.join('\n') }; }
   const seq = (android ? h.nodes.map(n => n.text) : h.nodes.filter(h.visible).map(h.textOf)).map(t => t.trim()).filter(Boolean);
   const texts = [...new Set(seq)];
@@ -1773,8 +2072,13 @@ function observeBlank(dir, rel, ran, ctx, seen) {
 
 // 被测 App 的调试端口：由项目 pack.resolvePort 决定（按进程定，别按「上次是几号」猜）；
 // 没有钩子时用 ACCEPTKIT_APP_PORT → 配方里的 port → 宿主登记的 ios.port。
-const resolvePort = (recipe, udid, ctx = {}) => (PACK.resolvePort ? PACK.resolvePort(recipe, udid, HELPERS) : null)
-  || process.env.ACCEPTKIT_APP_PORT || recipe.port || appOf('ios', ctx).port || '';
+// 给了设备就只认此刻在这台上监听的端口：核不到返回空（调用方报「没有 app 在监听」），不回落到固定端口 ——
+// 冷启后 app 还没开始监听时，固定端口往往正被同机另一台模拟器占着，读到的是别人那台（实测 2026-12-01）。
+const resolvePort = (recipe, udid, ctx = {}) => {
+  const p = (PACK.resolvePort ? PACK.resolvePort(recipe, udid, HELPERS) : null)
+    || process.env.ACCEPTKIT_APP_PORT || recipe.port || appOf('ios', ctx).port || '';
+  return udid && p && portOwnerSim(p) !== udid ? '' : p;
+};
 
 // 观测执行器注册表：内置通用通道 + 项目 pack.observers 提供的私有通道（同一个接口）。
 // 通道不存在 ≠ 判定：返回 error，由 observeOne 走后备通道或显式记为能力缺口。
@@ -1942,6 +2246,11 @@ function observeOne(run, r, c, id, opt) {
     return;
   }
   if (!normalizePlatforms(c).length) die(`${c.case} 没声明 platform —— 不再按 iOS 缺省解析操作配方，先把 platform 写上`);
+  // 前提与环境核对闸放在执行观测之前：没核完就不去碰设备（观测本身也会改 app 状态，比如导航到诊断页）
+  if (!opt.try) {
+    const why = preGate(runDir(run), r, c, run, e.role, { expectId: id, cfg: CFG, cfgSets: loadConfigSets(ROOT) });
+    if (why) die(`${id} 不观测：${why}`);
+  }
   const host = hostOfCase(c, plat);
   const tryGuess = { tryGuess: !!opt.try };
   const recipe = opRecipe(o.op, plat, host, tryGuess);
@@ -2101,6 +2410,7 @@ function observeOne(run, r, c, id, opt) {
   if (stale.length) { cur.superseded = [...new Set([...(cur.superseded || []), ...stale])]; for (const x of stale) delete r.reviews?.[rkey(id, x)]; }
   cur.observed = { op: usedOp, exec: usedRecipe?.exec || null, at: new Date().toISOString(), offline: !!opt['from-file'], strength, spec: judgeSpec(e),
                    ...(ladder.length > 1 ? { ladder } : {}) };
+  delete cur.why_manual;
   if (status === 'blocked') cur.blocked_kind = badG?.gd.blocked_kind || 'capability'; else delete cur.blocked_kind;
   // 前提不成立判 blocked 时也要进阻塞台账（否则 observe 判的 blocked 会绕过台账，直到 report 才被闸撞出来）
   if (status === 'blocked') {
@@ -2346,6 +2656,23 @@ function cmdReport({ pos }) {
   md += `## 分类树覆盖（CTM）\n\n`;
   for (const [k, m] of Object.entries(cov.hit)) md += `- **${k}**：` + Object.entries(m).map(([v, n]) => `${v}(${n})`).join(' ') + '\n';
   md += cov.uncovered.length ? `- ⚠️ 未覆盖：${cov.uncovered.join(', ')}\n\n` : `- ✅ 全覆盖\n\n`;
+  if (demandId) {
+    const dPlan = loadPlan(ROOT, demandId);
+    const relSurfaces = (dPlan?.surfaces || []).filter(s => [...(s.reuse || []), ...(s.new || [])].includes(c.case));
+    const unc = relSurfaces.length ? uncoveredState({ surfaces: relSurfaces, findings: dPlan?.findings || [] }) : null;
+    if (unc && (unc.open.length || unc.closed.length)) {
+      md += `## 稳定性边界（未覆盖与处置）\n\n`;
+      if (unc.open.length) {
+        md += `- ⚠️ **未收口盲区（${unc.open.length}）**：\n`;
+        for (const u of unc.open) md += `  - [${UNCOVERED_DISPOSITIONS[u.disposition] || u.disposition}${u.ref ? ` · ${u.ref}` : ''}] ${u.surface}/${u.id || ''} ${u.what}${u.impact ? `（后果：${u.impact}）` : ''}\n`;
+      }
+      if (unc.closed.length) {
+        md += `- ✅ **已兜底 / 已签放行（${unc.closed.length}）**：\n`;
+        for (const u of unc.closed) md += `  - [${UNCOVERED_DISPOSITIONS[u.disposition] || u.disposition}${u.ref ? ` · ${u.ref}` : ''}${u.by ? ` · ${u.by}` : ''}] ${u.surface}/${u.id || ''} ${u.what}\n`;
+      }
+      md += '\n';
+    }
+  }
 
   if (fails.length) {
     md += `## 发现（失败断言 → 精确定位）\n\n`;
@@ -3564,6 +3891,9 @@ function cmdDeviceAcquire({ opt }) {
   if (takeOver) notes.push(`${takeOver}。那一轮要接着做时，回去 acquire 会再接回来`);
   if (parallel) notes.push(`第二台：理由 ${parallel.kind}（${parallel.why}），需求原来那台是 ${parallel.with}`);
   const key = writeClaim(chosen.ref, run, holder, s, { cur, takeOver: cur && ours.has(cur.run) ? takeOver : null });
+  // 跨会话/跨运行污染提醒：如果这台设备最近被其他会话/运行动过，占上时立刻标出来，避免盲信旧环境
+  const contam = deviceContamination({ run, device: { key, udid: s.address || chosen.ref, address: s.address || null, name: s.name || s.avd || null } }, { runId: run, projectName: basename(ROOT), session: hostSession() });
+  if (contam.length) notes.push(`⚠️ 该设备最近被外部操作动过（${formatContamination(contam.at(-1))}）：请先 acceptkit pre ${run} --check 或核对全部基线环境`);
   return out(deviceCardOf(run, key, s, how, host[chosen.platform], notes));
 }
 
@@ -3797,11 +4127,15 @@ function cmdDevice({ pos, opt }) {
       // 只读选设备记录；读不了的运行（老目录没有 result.json、坏 JSON）跳过 —— loadResult 读不到会直接退出进程，不能用
       try { return existsSync(resultPath(x)) && (JSON.parse(readFileSync(resultPath(x), 'utf8')).device_picks || []).some(p => p.decision === 'boot' && p.chosen === lkey); } catch { return false; }
     });
-    if (!bootedBy) die(`${lkey} 不是 acceptkit 启动的（运行记录里没有启动它的选择），可能是用户自己开的：不替人关，问用户`);
+    // 不是 acceptkit 起的：可能是用户自己开着的，也可能是执行者的构建工具顺手起的（xcodebuild test 实测）。
+    // 后者由执行者登记怎么起起来的、工具记账后关；不登记不关。以前只能请用户用「!」代跑 simctl shutdown，绕过了钩子和台账
+    const why = typeof opt.why === 'string' ? opt.why.trim() : '';
+    if (!bootedBy && why.length < 10) die(`${lkey} 不是 acceptkit 启动的（运行记录里没有启动它的选择）。是你的构建 / 测试工具起的：acceptkit device stop ${lkey} --why "<哪条命令起的、上面动了什么>"（记进设备账本）；是用户自己开的：不关`);
     if (cur) { delete leases[lkey]; saveLeases(leases); }
     const off = shutdownDevice(lkey, ref);
     applyDevicePref();
-    console.log(`⏹  ${lkey}（run ${bootedBy} 选设备时启动的，现在没人占着）${off}`);
+    if (!bootedBy) { try { const f = join(dirname(USER_CONFIG), 'device-ops.jsonl'); mkdirSync(dirname(f), { recursive: true }); appendFileSync(f, JSON.stringify({ at: new Date().toISOString(), via: 'device stop', devices: [lkey], why }) + '\n'); } catch {} }
+    console.log(`⏹  ${lkey}（${bootedBy ? `run ${bootedBy} 选设备时启动的` : `不是 acceptkit 起的：${why}`}，现在没人占着）${off}`);
     return;
   }
   die('子命令：status | sweep [--dry-run] | stop <身份> | acquire --run R [--need k=v] | reject <身份> --run R --why ".." | pick --platform P [--need k=v] [--run R] | claim <身份> --run R --holder H [--note ..] [--take-over "<理由>"] | release <身份> --run R [--shutdown]');
@@ -4150,13 +4484,24 @@ function planPlatformErrors(plan) {
 // 评审单里每条用例的质量：不达标是硬错（不能批准）；提示与存量质量债汇总成一行
 function planQuality(plan) {
   const errs = [], warns = [];
+  // 这个需求做过改动研究（scope）：用例声明的覆盖范围 × 研究清单对账
+  { const sc = SCOPE.loadScope(ROOT, plan.demand);
+    if (!plan.code?.none && SCOPE.codeArgs(plan.code) && !sc) errs.push(`这次有代码改动，还没研究改动：acceptkit scope ${plan.demand}${SCOPE.codeArgs(plan.code)}`);
+    if (sc) { const cov = SCOPE.coverageCheck(sc, [...planCases(plan)].map(name => ({ name, c: tryLoadCase(name) })).filter(x => x.c), { sources: RK.knowledgeSources(ROOT) });
+      errs.push(...cov.errs.map(e => `覆盖范围：${e}`)); warns.push(...cov.warns.map(w => `覆盖范围：${w}`)); } }
   for (const name of planCases(plan)) {
     const c = tryLoadCase(name);
     if (!c) continue;
+    if (c.retired) {
+      errs.push(`用例 ${name} 已退役（${String(c.retired.why || '').slice(0, 80)}${c.retired.replaced_by ? `；替代用例：${c.retired.replaced_by}` : ''}），请从评审单移出（plan add-case --drop ${name}）或改用替代用例`);
+      continue;
+    }
     const q = caseQuality(c);
     const rules = fs => [...new Set(fs.map(f => f.rule))].join(' ');
     if (q.block.length) errs.push(`用例 ${name} 质量不达标（${rules(q.block)}）：acceptkit validate ${name}`);
     if (q.warn.length) warns.push(`用例 ${name} 质量提示 ${q.warn.length} 处（${rules(q.warn)}）`);
+    // 按 owner 原话豁免的接受风险类检查：列给 owner 看，不挡事
+    for (const [rule, f] of new Map(q.waived.filter(f => f.waived_quote).map(f => [f.rule, f]))) warns.push(`用例 ${name} 按 ${f.waived_by} 原话豁免 ${rule}（${f.title}）：「${String(f.waived_quote).slice(0, 60)}」—— ${String(f.waived).slice(0, 60)}`);
   }
   // 改动面级：这一面引用的用例合起来，有注入、没有一条经真实路径触发 —— 这条改动在真实路径上一次都没被触发过（Q32 的改动面版）
   const ops = loadOps();
@@ -4169,7 +4514,7 @@ function planQuality(plan) {
   return { errs, warns };
 }
 
-function cmdPlan({ pos }) {
+async function cmdPlan({ pos }) {
   const sub = pos[0] || die('用法：acceptkit plan <new|show|review|check|approve|return|add-case|build|finding|decide|bounce|settle|recheck> <demand> [..]\n       build = 记被测包（--build <组件>@<版本>[#<版本线>],…），事前评价按它剔掉不适用的断言\n       review = 给人读的评审稿（这次动了什么 → 所以验什么 → 挑几条真实断言展开），--out <file> 落盘');
   const demand = pos[1] || die('缺 <demand>（例：D1）');
   const { opt } = parseArgs(process.argv.slice(4));
@@ -4179,16 +4524,105 @@ function cmdPlan({ pos }) {
     if (plan && !opt.force) die(`需求 ${demand} 已有评审单（v${plan.revision}）。改它用 plan add-case / plan finding；真要重来加 --force`);
     const platform = opt.platform ? String(opt.platform) : null;
     if (platform && !RUNTIME_PLATFORMS.includes(platform)) die(`评审单的 --platform 只能是 ${RUNTIME_PLATFORMS.join('|')}（一条需求在一端验；两端都验就两张评审单）`);
-    if (opt.title) registerDemand(ROOT, { id: demand, title: String(opt.title), desc: opt.desc ? String(opt.desc) : '' });
-    plan = { demand, title: opt.title ? String(opt.title) : demandTitle(demand),
+    // 这次验收对应的代码改动：git 仓（含 worktree）由工具自己看当前分支相对主干改了什么，不问人；
+    // 一个仓都不知道时才要说清。不看的话，一次删 1 万行的下线改动可以只在方案里手写两次冷启动，切点一个都没进清单（实测）
+    const range = opt.range && opt.range !== true ? String(opt.range) : null, noCode = !!opt['no-code'];
+    const repoList = asList(opt.repo).map(x => { const [name, ...q] = String(x).split('='); return { name, path: q.join('=') }; }).filter(r => r.name && r.path);
+    const known = repoList.length ? repoList : (loadRounds(ROOT, demand)?.repos || []).filter(r => r.path);
+    let code;
+    if (noCode) { if (String(opt.why || '').trim().length < 6) die('--no-code 要带 --why 写清为什么没有代码改动（例：只改线上配置、回归存量版本）'); code = { none: true, why: String(opt.why).trim() }; }
+    else if (range) { if (!/^[^.\s]+\.\.[^.\s]+$/.test(range)) die('--range 写成 <base>..<head>'); code = { range, repos: known.map(r => ({ name: r.name, path: r.path })) }; }
+    else if (known.length) {
+      const repos = known.map(r => { if (!existsSync(r.path)) die(`仓不在：${r.name}=${r.path}`); const d = SCOPE.detectChange(r.path) || die(`${r.path} 不是 git 仓`); return { name: r.name, path: r.path, ...d }; });
+      code = repos.some(r => r.files) ? { repos, auto: true } : { none: true, auto: true, why: repos.map(r => `${r.name} 的 ${r.branch} 相对 ${r.base_ref || '主干'} 没有提交差异`).join('；'), repos };
+    } else die('这次验收对应的代码改动：给被测仓 --repo <名>=<路径>（git 仓、worktree 都行，工具自己看当前分支相对主干改了什么），或 --range <base>..<head>；确实没有代码改动的 --no-code --why "<为什么>"');
+
+    // 防分裂强闸：默认「1 worktree（按平台）= 1 需求」，同时尊重外部知识/API（pack.resolveDemand / demandIdentity）的同需求判定。
+    // 只要命中任何已有需求（含历史需求），必须经 owner 强确认（--supersedes <旧D> 或 --confirm-new-demand，配 --approved-by + --quote）才允许另起新需求。
+    const refsIn = asList(opt.ref);
+    const wtsIn = asList(opt.worktree);
+    const idMatch = await matchDemands(ROOT, {
+      cwd: process.cwd(),
+      repos: code?.repos || [],
+      worktrees: wtsIn,
+      platform,
+      title: opt.title ? String(opt.title) : demandTitle(demand),
+      refs: refsIn,
+      excludeDemand: demand,
+      useCwdWorktree: !noCode,
+    }, { pack: PACK, cfg: CFG, userCfg: readUserConfig(), helpers: HELPERS });
+    for (const w of idMatch.warnings) console.error(`⚠️  ${w}`);
+
+    const supersedesId = opt.supersedes ? String(opt.supersedes).trim() : null;
+    const confirmSplit = !!opt['confirm-new-demand'] || !!supersedesId;
+    let splitConfirm = null;
+    if (idMatch.matches.length && !opt.force) {
+      const approvedBy = String(opt['approved-by'] || opt.by || '').trim();
+      const quote = String(opt.quote || '').trim();
+      const splitWhy = String(opt.why || '').trim();
+      const validOwner = approvedBy && !SELF_DECIDER.test(approvedBy) && quote.length >= 4;
+      const lines = idMatch.matches.map(m => `  · ${m.id} [${DEMAND_STATUS_LABEL[m.status] || m.status}${m.superseded_by ? ` → ${m.superseded_by}` : ''}] ${m.title}\n    匹配依据：${m.reasons.join('；')}`).join('\n');
+      if (!confirmSplit || !validOwner || (!supersedesId && !noCode && splitWhy.length < 6)) {
+        const firstId = idMatch.matches[0].id;
+        die(`同一 worktree / 外部标识历史上已存在需求，不能静默新建 ${demand}：\n${lines}\n\n`
+          + `默认规则：一个 worktree（按平台）只对应一个需求，请直接沿用 ${firstId}（acceptkit next ${firstId} / plan add-case ${firstId} --replaces …），不要另起新需求。\n`
+          + `如确需新建 ${demand}，必须先经 owner 强确认并拿到原话，再二选一执行：\n`
+          + `  1) 取代并关闭旧需求：acceptkit plan new ${demand} … --supersedes ${firstId} --approved-by "<owner>" --quote "<owner原话>"\n`
+          + `  2) 保留旧需求并行新建：acceptkit plan new ${demand} … --confirm-new-demand --approved-by "<owner>" --quote "<owner原话>" --why "<为什么必须并行新建>"`);
+      }
+      splitConfirm = {
+        at: new Date().toISOString(),
+        by: approvedBy,
+        quote,
+        ...(supersedesId ? { mode: 'supersede', supersedes: supersedesId } : { mode: 'parallel', why: splitWhy }),
+        matched: idMatch.matches.map(m => ({ id: m.id, status: m.status, reasons: m.reasons })),
+      };
+    } else if (supersedesId) {
+      const approvedBy = String(opt['approved-by'] || opt.by || '').trim();
+      const quote = String(opt.quote || '').trim();
+      if (!approvedBy || SELF_DECIDER.test(approvedBy) || quote.length < 4) {
+        die('--supersedes 需要 owner 强确认：--approved-by "<owner>" --quote "<owner原话>"');
+      }
+      splitConfirm = { at: new Date().toISOString(), by: approvedBy, quote, mode: 'supersede', supersedes: supersedesId };
+    }
+    if (supersedesId && !knownDemands().has(supersedesId) && !loadPlan(ROOT, supersedesId)) {
+      die(`--supersedes 指向的旧需求 ${supersedesId} 不存在`);
+    }
+
+    registerDemand(ROOT, {
+      id: demand,
+      title: opt.title ? String(opt.title) : demandTitle(demand),
+      desc: opt.desc ? String(opt.desc) : '',
+      worktrees: idMatch.worktrees,
+      refs: idMatch.refs,
+      ...(supersedesId ? { supersedes: supersedesId } : {}),
+      ...(splitConfirm ? { split_confirm: splitConfirm } : {}),
+    });
+    plan = { demand,
+             code, title: opt.title ? String(opt.title) : demandTitle(demand),
              platform,   // ios | android；只对本平台报「操作缺实现」，并要求点名的用例在该平台可执行
+             ...(supersedesId ? { supersedes: supersedesId } : {}),
              ...(opt.build ? { build: (() => { try { parseBuild(opt.build); } catch (e) { die(e.message); } return String(opt.build); })() } : {}),
              revision: 1, created_at: new Date().toISOString(), approved_by: null, approved_at: null,
              surfaces: [], not_covered: [], history: [] };
     const f = savePlan(ROOT, plan);
+    if (supersedesId) {
+      const oldPlan = loadPlan(ROOT, supersedesId);
+      closeDemand(ROOT, supersedesId, {
+        status: 'superseded',
+        by: splitConfirm?.by || null,
+        why: splitConfirm?.quote || `由 ${demand} 接替`,
+        supersededBy: demand,
+        title: oldPlan?.title || supersedesId,
+      });
+      const oldCases = oldPlan ? [...planCases(oldPlan)].filter(n => !tryLoadCase(n)?.retired) : [];
+      console.log(`↻ 旧需求 ${supersedesId} 已关闭为「已被 ${demand} 接替」${oldCases.length ? `（旧单有 ${oldCases.length} 条未退役用例，next 会提示逐条登记 demand handover）` : ''}`);
+    }
     console.log(`📝 评审单骨架 → ${f}`);
+    if (idMatch.worktrees.length) console.log(`   已绑定 worktree：${idMatch.worktrees.join('、')}`);
+    if (idMatch.refs.length) console.log(`   已绑定外部标识：${idMatch.refs.join('、')}`);
     console.log(`   现在逐条填「改动面」。一条改动面 = 这次改了什么，它坏了端上会怎么表现。`);
-    console.log(`   加一条：acceptkit plan add-case ${demand} --surface S1 --change "<改动面>" --reuse a,b --new c --ops op1,op2`);
+    console.log(`   加一条：acceptkit plan add-case ${demand} --surface S1 --change "<改动面>" --reuse a,b --new c --ops op1,op2 --risk "<改坏了会怎样>" --uncovered "<这一面没验什么>"（risk / uncovered 不写 plan check 会报）`);
     console.log(`   要产品定的行为变更：acceptkit plan finding ${demand} --what "<一句话>" --kind <性质> --impact "<影响范围>" --why "<读懂要知道的事>" --option "<做法> => <后果>" --option .. --recommend "<推荐+理由>" --decide "<要你定什么>" --detail "<技术细节>"`);
     console.log(`   填完自检：acceptkit plan check ${demand}`);
     return;
@@ -4204,15 +4638,42 @@ function cmdPlan({ pos }) {
     return;
   }
   if (sub === 'add-case') {
-    const sid = opt.surface ? String(opt.surface) : die('缺 --surface <S-id>');
+    const sid = opt.surface ? String(opt.surface) : die('用法：acceptkit plan add-case <需求> --surface <S-id> --change "<改动面>" [--reuse a,b] [--new c] [--ops op1] --risk "<改坏了会怎样>" --uncovered "<这一面没验什么>"\n       acceptkit plan add-case <需求> --surface <S-id> --drop <用例,…> [--why "…"]   把用例从这一面移出（已批准的要 --why）');
     if (opt.build) { try { parseBuild(opt.build); } catch (e) { die(e.message); } plan.build = String(opt.build); }
     const before = approvedCases(plan);
     let s = plan.surfaces.find(x => x.id === sid);
     if (!s) { s = { id: sid, change: '', reuse: [], new: [], ops: [], note: '' }; plan.surfaces.push(s); }
     if (opt.change) s.change = String(opt.change);
+    if (opt.reuse !== undefined) {
+      for (const name of asList(opt.reuse)) {
+        const rc = tryLoadCase(name);
+        if (rc?.retired) die(`用例 ${name} 已退役（${String(rc.retired.why || '').slice(0, 80)}${rc.retired.replaced_by ? `；替代用例：${rc.retired.replaced_by}` : ''}），不能再被 --reuse 复用`);
+      }
+    }
     for (const [k, f] of [['reuse', 'reuse'], ['new', 'new'], ['ops', 'ops']])
       if (opt[f] !== undefined) s[k] = [...new Set([...(s[k] || []), ...asList(opt[f])])];
     if (opt.case) s.new = [...new Set([...(s.new || []), ...asList(opt.case)])];
+    // --replaces：加新退旧一次完成 —— 把被替代的旧用例从整张评审单所有改动面摘掉（不只当前面，解决 S3 替代 S0 旧用例留僵尸问题），
+    // 并记进 plan.replaced 供评审审批页一并展示。若某个旧改动面因此被清空，自动标 superseded_by 指向新改动面。
+    if (opt.replaces !== undefined) {
+      const rep = asList(opt.replaces);
+      const replacements = [...asList(opt.new), ...asList(opt.case), ...asList(opt.reuse)];
+      const curAll = planCases(plan);
+      const missing = rep.filter(x => !curAll.has(x));
+      if (missing.length) die(`--replaces 的 ${missing.join(' ')} 不在 ${demand} 的评审单里`);
+      const repSet = new Set(rep);
+      const at = new Date().toISOString();
+      for (const sf of plan.surfaces || []) {
+        const had = (sf.reuse || []).some(x => repSet.has(x)) || (sf.new || []).some(x => repSet.has(x));
+        if (!had) continue;
+        sf.reuse = (sf.reuse || []).filter(x => !repSet.has(x));
+        sf.new = (sf.new || []).filter(x => !repSet.has(x));
+        if (sf.id !== sid && !sf.reuse.length && !sf.new.length) sf.superseded_by = sid;
+      }
+      for (const old of rep) {
+        (plan.replaced ||= []).push({ old, by: replacements, surface: sid, at, ...(opt.why ? { why: String(opt.why) } : {}) });
+      }
+    }
     // --drop：把用例从本改动面的 reuse/new 里摘掉（例：原来整条复用的大用例，改成只引用其中相关断言抽出来的小用例）。
     // 与加用例一样是修订：已批准的单子要带 --why、升版本、重批。
     if (opt.drop !== undefined) {
@@ -4221,6 +4682,7 @@ function cmdPlan({ pos }) {
       if (missing.length) die(`--drop 的 ${missing.join(' ')} 不在 ${sid} 的引用里`);
       s.reuse = (s.reuse || []).filter(x => !drop.has(x)); s.new = (s.new || []).filter(x => !drop.has(x));
     }
+    for (const [k, label] of [['change', '改动面'], ['risk', '改坏了会怎样'], ['covered', '这一面验了什么'], ['uncovered', '这一面没验什么'], ['decide', '要你定什么'], ['note', '备注'], ['why', '为什么现在才改']]) if (opt[k] !== undefined && opt[k] !== true) plainOrDie(`${label}（--${k}）`, String(opt[k]));
     if (opt.note) s.note = String(opt.note);
     // 评审人视角的字段（只给用例名，评审人没法评审）——
     // 闸需要的是「哪些用例在范围内」，评审人需要的是「坏了会怎样 / 够不够 / 漏了什么」。
@@ -4262,6 +4724,7 @@ function cmdPlan({ pos }) {
     const fields = {};
     for (const k of ['what', 'detail', 'decide', 'kind', 'impact', 'why', 'recommend']) if (opt[k] !== undefined) fields[k] = String(opt[k]);
     if (opt.option !== undefined) fields.options = [].concat(opt.option).map(parseOption);
+    if (opt['owner-reason'] !== undefined) { const r = String(opt['owner-reason']); if (!OWNER_REASONS[r]) die(`--owner-reason 只能是 ${Object.keys(OWNER_REASONS).join('|')}`); fields.owner_reason = r; }
     const usage = `\n   性质 --kind ${Object.keys(FINDING_KINDS).join('|')}；写法见 docs/finding-quality.md`;
     if (opt.finding) {
       const fid = String(opt.finding);
@@ -4364,6 +4827,66 @@ function cmdPlan({ pos }) {
     console.log(`✅ ${fids.join('、')} 已定（${by}）：${quote.slice(0, 80)}${quote.length > 80 ? '…' : ''}`);
     const left = (plan.findings || []).filter(x => !x.decided_by && !x.settled).length;
     console.log(`   还有 ${left} 条等 owner 定`);
+    return;
+  }
+  // ---- plan unexec：判了不可执行的用例怎么处理 —— 执行者定（用例的生成、升级、替代、退役归执行者管，12-01 用户定的）----
+  // keep 保留补齐 | superseded 已被评审单里另一条替代（这条退役，后面的需求不再复用） | drop 这次验不了（报告列为没覆盖）。
+  // 移出 / 替代：评审单升版本、不清批准（只减不加），写进修订历史和「AI 自动改范围」，owner 在需求页看得到、可推翻。
+  // owner 在聊天里自己说了怎么办的，带 --by <他> --quote "<原话>" 记成他的决定
+  if (sub === 'unexec') {
+    const name = opt.case ? String(opt.case) : die('缺 --case <用例>');
+    const choice = String(opt.choice || ''); if (!['drop', 'superseded', 'keep'].includes(choice)) die('--choice 只能是 keep（保留，补齐后再跑）| superseded（已被评审单里另一条替代）| drop（这次验不了）');
+    const why = String(opt.why || '').trim(); if (why.length < 6) die('缺 --why "<为什么这么处理>"：会写进需求页的改动记录，owner 看得到');
+    plainOrDie('处理理由（--why）', why);
+    const by = opt.by ? String(opt.by) : 'executor', owner = !SELF_DECIDER.test(by);
+    if (owner && !opt.quote) die(`--by ${by}：记成 owner 的决定要带 --quote "<他的原话>"；是你自己定的就别写 --by`);
+    const quote = owner ? String(opt.quote) : null;
+    if (!plan) die(`需求 ${demand} 没有评审单`);
+    if (!planCases(plan).has(name)) die(`${name} 不在 ${demand} 的评审单里`);
+    const c = tryLoadCase(name); if (!c?.unexecutable) die(`${name} 没判不可执行，不用处理（判：acceptkit clarify ${name} --unexecutable --why … --fix …）`);
+    const replacedBy = opt['replaced-by'] ? String(opt['replaced-by']).trim() : null;
+    if (choice === 'superseded') {
+      if (!replacedBy) die('--choice superseded 要写 --replaced-by <替代它的用例>：说不出哪条替代了它，就不算替代');
+      if (!tryLoadCase(replacedBy)) die(`--replaced-by ${replacedBy} 对应的用例不存在`);
+      if (!planCases(plan).has(replacedBy)) die(`${replacedBy} 不在 ${demand} 的评审单里：替代它的那条要在这次验收里，先 plan add-case 加进来`);
+    }
+    const at = new Date().toISOString();
+    (plan.unexec ||= {})[name] = { choice, ...(replacedBy ? { replaced_by: replacedBy } : {}), by, ...(quote ? { quote } : {}), why_choice: why, at, why: String(c.unexecutable.why || c.unexecutable) };
+    if (choice !== 'keep') {
+      for (const s of plan.surfaces || []) { s.reuse = (s.reuse || []).filter(x => x !== name); s.new = (s.new || []).filter(x => x !== name); }
+      plan.revision = (plan.revision || 1) + 1;
+      const change = choice === 'superseded' ? `移出 ${name}（已被 ${replacedBy} 替代，退役）：${why}` : `移出 ${name}（这次验不了，列为没覆盖）：${why}`;
+      (plan.history ||= []).push({ revision: plan.revision, at, by: owner ? by : null, change });
+      plan.notices = [...(plan.notices || []), { at, case: name, tier: 'scope', why, rules: ['unexec'], changes: [change], reset: [] }].slice(-200);
+      if (choice === 'superseded') {
+        const raw = JSON.parse(readFileSync(c._path, 'utf8'));
+        (raw.clarified ||= []).push({ at, run: null, what: `退役用例（${demand}，被 ${replacedBy} 替代）`, before: raw.retired || null });
+        raw.retired = { at, by, why, replaced_by: replacedBy, demand };
+        writeFileSync(c._path, JSON.stringify(raw, null, 2) + '\n');
+      }
+    }
+    savePlan(ROOT, plan);
+    if (owner) recordApproval(ROOT, { kind: 'unexec', subject: demand, by, quote, detail: { case: name, choice, ...(replacedBy ? { replaced_by: replacedBy } : {}) } });
+    if (JSON_MODE) return planStateCard(demand, plan);
+    console.log(choice === 'superseded' ? `✅ ${name} 被 ${replacedBy} 替代，移出 ${demand} 并退役（v${plan.revision}，批准不变）`
+      : choice === 'drop' ? `✅ ${name} 移出 ${demand}，报告列为没覆盖（v${plan.revision}，批准不变）`
+      : `✅ ${name} 保留：补齐后 clarify ${name} --executable 再跑`);
+    return;
+  }
+  // ---- plan follow：执行者照 owner 的答复（定了的 finding、答了的提问）做完了，记下做了什么 ----
+  if (sub === 'follow') {
+    const ids = String(opt.id || die('缺 --id F3,Q2（照着做完的那几件）')).split(',').map(x => x.trim()).filter(Boolean);
+    const note = String(opt.note || '').trim(); if (note.length < 4) die('缺 --note "<照答复做了什么>"（什么都不用做也写一句为什么）');
+    const at = new Date().toISOString();
+    for (const id of ids) {
+      if (/^Q\d+$/.test(id)) { try { AG.followAsk(ROOT, demand, id, note); } catch (e) { die(e.message); } continue; }
+      const f = (plan?.findings || []).find(x => x.id === id) || die(`${demand} 里没有 ${id}`);
+      if (!f.decided_by) die(`${id} owner 还没定，没什么可照着做的`);
+      f.followed = { note, at };
+    }
+    if (ids.some(id => !/^Q\d+$/.test(id))) savePlan(ROOT, plan);
+    if (JSON_MODE) return { kind: 'followed', demand, ids, note };
+    console.log(`✓ ${ids.join('、')} 照答复做完：${note.slice(0, 80)}`);
     return;
   }
   // ---- plan settle：执行者把「其实不用 owner 定」的 finding 收口 ----
@@ -4578,6 +5101,11 @@ function cmdPlan({ pos }) {
     }
     { const recent = (plan.notices || []).slice(-10);
       if (recent.length) { console.log(`\n  最近的用例改动（已记下）：`); for (const n of recent) console.log(`   ${n.at.slice(0, 16).replace('T', ' ')} ${n.case}${n.acked_by ? `（${n.acked_by} 认了）` : n.rules?.length ? `（自动批准 ${n.rules.join(' ')}）` : '（事后通知）'}：${n.changes.join('；') || '—'} —— ${n.why}`); } }
+    { const unc = uncoveredState(plan);
+      if (unc.all.length) {
+        console.log(`\n  稳定性边界（未覆盖处置）：已兜底/已闭环 ${unc.closed.length} · 未收口盲区 ${unc.open.length}${unc.legacy.length ? ` · 待结构化旧文本 ${unc.legacy.length}` : ''}`);
+        for (const u of unc.open) console.log(`   ⚠️  ${u.surface}/${u.id || '?'} [${UNCOVERED_DISPOSITIONS[u.disposition] || u.disposition}${u.ref ? ` · ${u.ref}` : ''}] ${u.what}${u.impact ? `（后果：${u.impact}）` : ''}`);
+      } }
     if (warns.length) { console.log(`\n  ⚠️  ${warns.length} 处提示：`); for (const w of warns) console.log(`   · ${w}`); }
     if ((plan.surfaces || []).some(s => (s.new || []).length)) { console.log(`\n  评审时逐条问新建用例（机器判断不了）：`); for (const q of QUESTIONS) console.log(`   ? ${q}`); }
     { const ag = planAssessGate(plan, 'tool');
@@ -4639,6 +5167,7 @@ function cmdPlan({ pos }) {
     if (!edits.length) { console.log(`✅ ${demand}: 用例内容与批准时一致，没有改动`); return; }
     if (!opt.why) die(`${edits.length} 条用例在批准后被改过：${edits.map(x => x.case).join(', ')}\n   记下改动必须带 --why "<为什么改>"`);
     const why = String(opt.why), now = new Date().toISOString();
+    plainOrDie('修订理由（--why）', why);
     const resets = [];
     for (const x of edits) {
       if (!(x.reset || []).length) continue;
@@ -4667,7 +5196,74 @@ function cmdPlan({ pos }) {
     if (resets.length) { console.log('   作废的旧结论（按新判法重测）：'); for (const l of resets) console.log(`     ${l}`); }
     return;
   }
-  die(`未知子命令 ${sub}（new|show|review|check|approve|return|add-case|finding|decide|bounce|settle|recheck）`);
+  if (sub === 'uncovered') {
+    const outSummary = () => {
+      const unc = uncoveredState(plan);
+      if (JSON_MODE) return { kind: 'uncovered', demand, open: unc.open.length, closed: unc.closed.length, legacy: unc.legacy.length, counts: unc.counts, items: unc.all };
+      console.log(`🛡️ ${demand} 稳定性边界（未覆盖处置）：已兜底/已闭环 ${unc.closed.length} · 未收口盲区 ${unc.open.length}${unc.legacy.length ? ` · 待结构化旧文本 ${unc.legacy.length}` : ''}`);
+      for (const u of unc.all) {
+        const tag = u.legacy ? '待结构化' : `${UNCOVERED_DISPOSITIONS[u.disposition] || u.disposition}${u.ref ? ` · ${u.ref}` : ''}${u.by ? ` · ${u.by}` : ''}`;
+        console.log(`   ${u.closed ? '✅' : u.legacy ? '📝' : '⚠️'} ${u.surface}${u.id ? `/${u.id}` : ''} [${tag}] ${u.what}${u.impact ? `（后果：${u.impact}）` : ''}`);
+      }
+      return;
+    };
+    if (!opt.what && !opt.accept && !opt.rm) return outSummary();
+    const sid = opt.surface ? String(opt.surface) : die(`缺 --surface <S-id>（例：--surface S1）`);
+    const s = (plan.surfaces || []).find(x => x.id === sid) || die(`${demand} 里没有改动面 ${sid}`);
+    s.uncovered_items ||= [];
+    if (opt.rm) {
+      const uid = String(opt.rm);
+      const before = s.uncovered_items.length;
+      s.uncovered_items = s.uncovered_items.filter(x => x.id !== uid);
+      if (s.uncovered_items.length === before) die(`${sid} 里没有未覆盖项 ${uid}`);
+      savePlan(ROOT, plan);
+      console.error(`🗑️ 已从 ${sid} 移除未覆盖项 ${uid}`);
+      return outSummary();
+    }
+    if (opt.accept) {
+      const uid = String(opt.accept);
+      const item = s.uncovered_items.find(x => x.id === uid) || die(`${sid} 里没有未覆盖项 ${uid}`);
+      const by = opt.by ? String(opt.by).trim() : die('签字放行须给 --by <owner>');
+      if (SELF_DECIDER.test(by)) die(`--by ${by} 是执行者自己：未覆盖风险的签字放行只能由 owner 本人记录`);
+      const quote = opt.quote ? String(opt.quote).trim() : die('签字放行须给 --quote "<owner 原话>"');
+      Object.assign(item, { disposition: 'accepted_risk', by, quote, accepted_at: new Date().toISOString() });
+      savePlan(ROOT, plan);
+      recordApproval(ROOT, { kind: 'uncovered_accept', subject: demand, by, quote, detail: { surface: sid, id: uid, what: item.what } });
+      console.error(`✅ ${sid}/${uid} 已由 ${by} 签字放行（accepted_risk）`);
+      return outSummary();
+    }
+    const what = String(opt.what || '').trim() || die('缺 --what "<具体没覆盖什么>"');
+    const disp = String(opt.disposition || '').trim();
+    if (!UNCOVERED_DISPOSITIONS[disp]) die(`--disposition 只能是 ${Object.keys(UNCOVERED_DISPOSITIONS).join('|')}`);
+    const ref = opt.ref ? String(opt.ref).trim() : null;
+    if (disp === 'other_proof' && !ref) die('disposition=other_proof 必须给 --ref "<单测名 / 关联 MR / scope-audit 编号>"');
+    if (disp === 'finding') {
+      if (!ref) die('disposition=finding 必须给 --ref <Fxx>');
+      if (!(plan.findings || []).some(f => f.id === ref)) die(`${demand} 里没有 finding ${ref}`);
+    }
+    let by = null, quote = null;
+    if (disp === 'accepted_risk') {
+      by = opt.by ? String(opt.by).trim() : die('disposition=accepted_risk 必须给 --by <owner>');
+      if (SELF_DECIDER.test(by)) die(`--by ${by} 是执行者自己：未覆盖风险只能由 owner 本人签字放行`);
+      quote = opt.quote ? String(opt.quote).trim() : die('disposition=accepted_risk 必须给 --quote "<owner 原话>"');
+    }
+    const maxN = s.uncovered_items.reduce((m, x) => Math.max(m, Number(String(x.id || '').slice(1)) || 0), 0);
+    const entry = {
+      id: `U${maxN + 1}`,
+      what,
+      disposition: disp,
+      ...(ref ? { ref } : {}),
+      ...(opt.impact ? { impact: String(opt.impact).trim() } : {}),
+      ...(by ? { by, quote } : {}),
+      at: new Date().toISOString(),
+    };
+    s.uncovered_items.push(entry);
+    savePlan(ROOT, plan);
+    if (disp === 'accepted_risk') recordApproval(ROOT, { kind: 'uncovered_accept', subject: demand, by, quote, detail: { surface: sid, id: entry.id, what } });
+    console.error(`✅ 已记录 ${sid}/${entry.id} [${UNCOVERED_DISPOSITIONS[disp]}${ref ? ` · ${ref}` : ''}] ${what}`);
+    return outSummary();
+  }
+  die(`未知子命令 ${sub}（new|show|review|check|approve|return|add-case|finding|decide|bounce|settle|recheck|uncovered）`);
 }
 
 // ════════════ 流水线：执行期阻塞当场上报 ════════════
@@ -4697,7 +5293,8 @@ function cmdBlockers({ pos }) {
     const group = ids.map(id => all.find(x => x.id === id) || die(`没有 ${id}`));
     // 要 owner 拍板的问题（finding-quality.mjs blockerAskProblems）：问句、为什么要问你、选项 + 后果、推荐
     if (opt.ask) { const g = AG.askCheck(ROOT, demand, String(opt.ask), { plan: loadPlan(ROOT, demand), blockers: all.filter(b => !ids.includes(b.id)), notMine: opt['not-mine'] });
-      if (!g.ok) die(`这件事不该问 owner：${g.msg}`); }
+      if (!g.ok) die(`这件事不该问 owner：${g.msg}`);
+      if (g.overrode) for (const x of group) (x.ask ||= {}).not_mine = String(opt['not-mine']); }
     if (opt.ask || opt['why-you'] || opt.option || opt.recommend) for (const x of group) {
       const a = (x.ask ||= {});
       if (opt.ask) a.question = String(opt.ask);
@@ -4758,6 +5355,9 @@ function cmdBlockers({ pos }) {
     return;
   }
   if (opt.raise) {
+    // 和已答过的阻塞同一个解锁条件：沿用那次答复，落盘，不再提给 owner
+    { const inh = inheritAnswers(all), got = inh.filter((b, i) => b.answer_from && !all[i].answer);
+      if (got.length) { all = inh; writeBlockers(ROOT, demand, all); console.log(`↪ ${got.map(b => `${b.id} 沿用 ${b.answer_from} 的答复`).join('；')}（同一个解锁条件，owner 已答过）`); } }
     const todo = all.filter(x => !x.reported && !x.resolved);
     if (!todo.length) { console.log(`✅ ${demand} 没有待提的阻塞`); return; }
     // 「不知道怎么操作」这类阻塞是要复盘的，因为它应该在用例评审里就提出来。
@@ -4840,16 +5440,327 @@ function cmdBlockers({ pos }) {
   if (grp.待提.length) console.log(`\n⚠️  ${grp.待提.length} 条还没提给 owner —— 报告出不来：acceptkit blockers ${demand} --raise`);
 }
 
+// ════════════ pre：本运行的前提与环境核对 ════════════
+// 用例的 preconditions、provenance 被测物标识、项目 env.baseline、残留覆盖文件（override_files）与生效配置集（configsets），
+// 逐条核过或 --evidence --all / --check 批量核过、留原始证据，才能记 pass / fail（core/pre-check.mjs）
+function runAutoPreCheck(run, r, c, dir, due, cfgSets) {
+  const checked = [], failed = [], skipped = [];
+  const plat = r.device?.platform || r.platform || runtimePlatform(c, r);
+  const host = hostFor(plat, { c });
+  const app = (!host.error && plat) ? hostApp(CFG, host.id, plat) : {};
+  const serial = (r.device?.key && plat === 'android') ? (() => { try { return liveAddress(run, r); } catch { return r.device?.address || r.device?.udid || ''; } })() : (r.device?.address || r.device?.udid || '');
+  const vars = {
+    serial: serial || '',
+    device: r.device?.key || serial || '',
+    package: app.package || '',
+    bundle: app.bundle || '',
+    run: String(run),
+  };
+  const blocks = [];
+  const evRel = `evidence/pre-check-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`;
+  const evAbs = join(dir, evRel);
+  const ensureEv = () => {
+    mkdirSync(join(dir, 'evidence'), { recursive: true });
+    writeFileSync(evAbs, blocks.join('\n\n') + '\n');
+  };
+
+  for (const d of due) {
+    if (d.kind === 'override') {
+      if (plat !== 'android' || !serial) { skipped.push({ key: d.key, why: '仅绑定 Android 设备支持自动检查残留文件' }); continue; }
+      const safePath = String(d.path).replace(/'/g, "'\\''");
+      const q = spawnSync(ANDROID.adbBin(), ['-s', serial, 'shell', `ls -la '${safePath}' 2>&1 || true`], { encoding: 'utf8', timeout: 15_000 });
+      const out = (q.stdout || '') + (q.stderr || '');
+      blocks.push(`=== ${d.key} ===\n$ adb -s ${serial} shell ls -la '${safePath}'\n${out.trim() || '(empty)'}`);
+      ensureEv();
+      const absent = /No such file|not found|does not exist/i.test(out);
+      if (absent) {
+        const rec = recordPre(dir, r, c, { key: d.key, evidence: evRel, quote: out.trim().split('\n')[0] || `absent: ${d.path}`, cfg: CFG, cfgSets, absentOk: true });
+        checked.push({ key: d.key, ok: true, quote: rec.quote });
+      } else {
+        const actual = `发现残留覆盖文件 ${d.path}：${out.trim().slice(0, 120)}`;
+        recordPre(dir, r, c, { key: d.key, fail: true, actual, cfg: CFG, cfgSets });
+        failed.push({ key: d.key, actual });
+      }
+      continue;
+    }
+    if (d.check?.cmd) {
+      const cmdLine = String(d.check.cmd).replace(/\{([a-z_]+)\}/g, (_, k) => vars[k] ?? '');
+      const q = spawnSync('/bin/sh', ['-c', cmdLine], { encoding: 'utf8', timeout: 30_000, cwd: dir });
+      const out = (q.stdout || '') + (q.stderr || '');
+      blocks.push(`=== ${d.key} ===\n$ ${cmdLine}\n(exit=${q.status})\n${out.trim() || '(empty)'}`);
+      ensureEv();
+      try {
+        const rec = recordPre(dir, r, c, { key: d.key, evidence: evRel, cfg: CFG, cfgSets });
+        checked.push({ key: d.key, ok: true, quote: rec.quote });
+      } catch (e) {
+        const actual = `${e.message}（输出：${out.trim().slice(0, 100)}）`;
+        recordPre(dir, r, c, { key: d.key, fail: true, actual, cfg: CFG, cfgSets });
+        failed.push({ key: d.key, actual });
+      }
+      continue;
+    }
+    skipped.push({ key: d.key, why: '无自动检查命令（用 --evidence <综合诊断文件> --all 或逐条核）' });
+  }
+  return { evidence: blocks.length ? evRel : null, checked, failed, skipped };
+}
+
+function cmdPre({ pos, opt }) {
+  const run = pos[0] || die('用法：acceptkit pre <run> [--item <序号> | --pin <名> | --base <id> | --cfg <集:项> | --override <路径>] [--evidence <证据文件> [--quote "<读到的原文>"] [--all] | --check | --fail --actual "<实际是什么>"]');
+  if (!existsSync(resultPath(String(run)))) die(`没有运行 ${run}`);
+  const r = loadResult(String(run)), c = loadCase(r.case_ref || r.case), dir = runDir(String(run));
+  const cfgSets = loadConfigSets(ROOT);
+  const expectId = opt.expect ? String(opt.expect) : null;
+  const dueOpts = { cfg: CFG, cfgSets, expectId };
+  let key = null;
+  try { key = resolvePreKey(dir, r, c, opt, { cfgSets }); } catch (e) { die(e.message); }
+
+  let rec = null, batchRes = null, checkRes = null;
+  if (opt.check) {
+    const due0 = preDue(dir, r, c, dueOpts);
+    checkRes = runAutoPreCheck(String(run), r, c, dir, due0, cfgSets);
+    saveResult(String(run), r);
+  } else if (opt.all) {
+    if (!opt.evidence) die('--all 要配 --evidence <综合诊断证据文件>');
+    try { batchRes = verifyPreEvidence(dir, r, c, { evidence: String(opt.evidence), cfg: CFG, cfgSets, expectId }); } catch (e) { die(e.message); }
+    saveResult(String(run), r);
+  } else if (key) {
+    try {
+      rec = recordPre(dir, r, c, {
+        key,
+        evidence: opt.evidence && String(opt.evidence),
+        quote: opt.quote && String([].concat(opt.quote).join(' ')),
+        fail: !!opt.fail,
+        actual: opt.actual && String(opt.actual),
+        cfg: CFG,
+        cfgSets,
+      });
+    } catch (e) { die(e.message); }
+    saveResult(String(run), r);
+  }
+  const due = preDue(dir, r, c, dueOpts);
+  const contam = [...new Set(due.map(d => d.contaminated_by && formatContamination(d.contaminated_by)).filter(Boolean))];
+  if (JSON_MODE) {
+    return {
+      kind: 'pre', run: String(run),
+      ...(rec ? { recorded: { key, ...rec } } : {}),
+      ...(batchRes ? { matched: batchRes.matched, unmatched: batchRes.unmatched, manual: batchRes.manual } : {}),
+      ...(checkRes ? { checked: checkRes.checked, failed: checkRes.failed, skipped: checkRes.skipped, ...(checkRes.evidence ? { evidence: checkRes.evidence } : {}) } : {}),
+      ...(contam.length ? { contamination: contam } : {}),
+      due,
+    };
+  }
+  if (rec) console.log(rec.ok ? `✓ ${key} 核过` : `✗ ${key} 不成立：${rec.actual}`);
+  if (batchRes) {
+    console.log(`✓ 批量核对：通过 ${batchRes.matched.length} 项${batchRes.unmatched.length ? `，不匹配 ${batchRes.unmatched.length} 项` : ''}${batchRes.manual.length ? `，需手工 --quote ${batchRes.manual.length} 项` : ''}`);
+    for (const u of batchRes.unmatched) console.log(`   ✗ 不匹配 ${u.key}：预期 ${u.expected}（${u.text}）`);
+  }
+  if (checkRes) {
+    console.log(`✓ 自动核对：通过 ${checkRes.checked.length} 项${checkRes.failed.length ? `，不成立 ${checkRes.failed.length} 项` : ''}${checkRes.evidence ? `（证据：${checkRes.evidence}）` : ''}`);
+    for (const f of checkRes.failed) console.log(`   ✗ ${f.key}：${f.actual}`);
+  }
+  if (contam.length) console.log(`⚠️ 检测到设备跨会话/跨运行改动：\n${contam.map(x => `   · ${x}`).join('\n')}`);
+  console.log(due.length ? `还要核 ${due.length} 项：\n${due.map(d => `   · ${d.key} ${d.text}（${d.how}）`).join('\n')}` : '✅ 前提与环境都核过了，可以判');
+}
+
+// ════════════ batch：按环境组织执行顺序与批执行 ════════════
+async function cmdBatch({ pos, opt }) {
+  let D = pos[0] ? String(pos[0]) : null;
+  let locatedBy = null;
+  if (!D) {
+    const loc = await locateDemandForCwd(ROOT, { cwd: process.cwd(), pack: PACK, cfg: CFG, userCfg: readUserConfig(), helpers: HELPERS });
+    if (loc.activeMatches.length === 1) { D = loc.activeMatches[0].id; locatedBy = loc.activeMatches[0].reasons.join('；'); }
+    else if (loc.activeMatches.length > 1) die(`当前目录匹配到多条活跃需求，请显式指定：acceptkit batch <需求>\n` + loc.activeMatches.map(m => `  · ${m.id} ${m.title}`).join('\n'));
+    else die('用法：acceptkit batch [<需求>] [--open <B1|all>] [--session <id>] [--all] [--json]');
+  }
+  const plan = loadPlan(ROOT, D) || die(`需求 ${D} 没有评审单：acceptkit plan new ${D} …`);
+  const order = [...planCaseSet(plan)];
+  const cfgSets = loadConfigSets(ROOT);
+  const currentEnv = currentDeviceEnv(ROOT, D, cfgSets, CFG);
+
+  // 汇总每条用例当前活跃的未完成 run 与剩余未测断言数
+  const DONE = new Set(['pass', 'fail', 'na']);
+  const openRunsByCase = new Map();
+  const runsDir = join(ROOT, 'runs');
+  if (existsSync(runsDir)) {
+    for (const id of readdirSync(runsDir).sort()) {
+      const rp = resultPath(id);
+      if (!existsSync(rp)) continue;
+      let r; try { r = JSON.parse(readFileSync(rp, 'utf8')); } catch { continue; }
+      if ((r.demand?.id || r.demand) !== D) continue;
+      const todos = Object.values(r.results || {}).filter(v => !DONE.has(v?.status || 'todo')).length;
+      if (todos > 0) openRunsByCase.set(r.case, { run: id, todo: todos, session: r.session });
+    }
+  }
+  // 判定哪些用例还有未测断言（--all 时全部评审单用例），与 next / rounds 口径一致
+  const targetCases = [], missingCases = [];
+  const rf = loadRounds(ROOT, D);
+  const recs = demandRecords(runsOfDemand(D), safeResult);
+  const allKeys = [];
+  const loadedCases = new Map();
+  for (const name of order) {
+    const c = tryLoadCase(name);
+    if (!c) { missingCases.push(name); continue; }
+    loadedCases.set(name, c);
+    for (const e of allExpects(c)) allKeys.push(`${name}::${e.id}`);
+  }
+  const latestByKey = rf?.rounds?.length
+    ? resolveState(rf, rf.rounds.length - 1, recs, allKeys)
+    : Object.fromEntries(recs.map(x => [x.key, { status: x.status }]));
+  const doneCases = new Set();
+  for (const [name, c] of loadedCases) {
+    const exps = allExpects(c);
+    const hasOpen = openRunsByCase.has(name);
+    const allDone = !hasOpen && exps.length > 0 && exps.every(e => {
+      const st = latestByKey[`${name}::${e.id}`];
+      return st && DONE.has(st.status);
+    });
+    if (allDone) doneCases.add(name);
+    if (opt.all || !allDone) targetCases.push(c);
+  }
+  const bp = planBatches(targetCases, { cfgSets, cfg: CFG, currentEnv, planOrder: order });
+
+  let opened = null, skipped = null, sessionUsed = null;
+  if (opt.open) {
+    // 冒烟闸：与 next.mjs 同口径，评审单已批且配置了冒烟项但本轮未过时不允许批量开跑
+    if (plan.approved_at) {
+      const curRound = loadRounds(ROOT, D)?.rounds?.at(-1)?.id;
+      const smokeRunsAll = existsSync(runsDir) ? readdirSync(runsDir).sort().flatMap(id => {
+        try { const r = JSON.parse(readFileSync(resultPath(id), 'utf8')); return (r.demand?.id || r.demand) === D ? [{ id, r }] : []; } catch { return []; }
+      }) : [];
+      for (const p of normalizePlatforms(plan).filter(x => x === 'android' || x === 'ios')) {
+        const spec = smokeSpec(CFG, p); if (!spec) continue;
+        if (Array.isArray(spec.demands) && !spec.demands.includes(D)) continue;
+        const sr = smokeRunsAll.filter(x => x.r.case === smokeCaseId(p) && (!curRound || x.r.round === curRound));
+        const st = smokeState(sr, spec);
+        if (st.state !== 'pass') die(`本轮 ${p} 冒烟还没过（${st.state}），不能批量开跑用例：先 acceptkit smoke ${D} --platform ${p}`);
+      }
+    }
+    const want = String(opt.open).trim();
+    const picked = want.toLowerCase() === 'all' ? bp.batches : bp.batches.filter(b => b.id.toLowerCase() === want.toLowerCase());
+    if (!picked.length) die(`没有批次 ${want}（可选：${bp.batches.map(b => b.id).join(' / ') || '无'} 或 all）`);
+    sessionUsed = opt.session ? String(opt.session) : `${new Date().toISOString().slice(0, 10)}-${D}-${want.toLowerCase() === 'all' ? 'batch' : picked[0].id.toLowerCase()}`;
+    opened = []; skipped = [];
+    const caseById = new Map(targetCases.map(c => [c.case, c]));
+    for (const b of picked) {
+      for (const cid of b.cases) {
+        if (openRunsByCase.has(cid)) {
+          skipped.push({ batch: b.id, case: cid, run: openRunsByCase.get(cid).run, why: '已有进行中的运行' });
+          continue;
+        }
+        const c = caseById.get(cid);
+        const created = createRun(c, { demand: D, session: sessionUsed });
+        opened.push({ batch: b.id, case: cid, run: created.run, expects: created.expects });
+      }
+    }
+  }
+
+  const outBatches = bp.batches.map(b => ({
+    ...b,
+    open_runs: b.cases.filter(cid => openRunsByCase.has(cid)).map(cid => ({ case: cid, ...openRunsByCase.get(cid) })),
+  }));
+  const payload = {
+    kind: 'batch', demand: D,
+    ...(locatedBy ? { located_by: locatedBy } : {}),
+    current_env: currentEnv ? { platform: currentEnv.platform, host: currentEnv.host || null, device: currentEnv.device, from_run: currentEnv.from_run, env_items: currentEnv.env_items, mock_items: currentEnv.mock_items } : null,
+    summary: { ...bp.summary, done_cases: doneCases.size, missing_cases: missingCases.length },
+    batches: outBatches,
+    ...(opened ? { session: sessionUsed, opened, skipped } : {}),
+  };
+  if (JSON_MODE) return payload;
+  if (locatedBy) console.log(`📍 自动定位需求 ${D}（${locatedBy}）`);
+  console.log(`📦 环境批次计划 · 需求 ${D}（待测 ${bp.summary.case_count} 条分 ${bp.summary.batch_count} 批${doneCases.size ? `，已完成 ${doneCases.size} 条` : ''}${bp.summary.saved_pct > 0 ? `；按批执行预计减少 ${bp.summary.saved_pct}% 环境切换代价：${bp.summary.naive_cost} → ${bp.summary.batched_cost}` : ''}）`);
+  if (currentEnv) console.log(`   当前设备环境（来自 ${currentEnv.from_run}${currentEnv.device ? ` · ${currentEnv.device}` : ''}）：${currentEnv.platform}${Object.keys(currentEnv.env_items).length ? ` · env(${Object.entries(currentEnv.env_items).map(([k, v]) => `${k}=${v}`).join(', ')})` : ''}${Object.keys(currentEnv.mock_items).length ? ` · mock(${Object.entries(currentEnv.mock_items).map(([k, v]) => `${k}=${v}`).join(', ')})` : ''}`);
+  for (const b of outBatches) {
+    const sw = b.switch_from_prev.diff.length ? `  切换(${b.switch_from_prev.cost})：${b.switch_from_prev.diff.join('、')}` : '  无需切环境';
+    console.log(`\n  ${b.id}  ${b.label}（${b.size} 条）${sw}`);
+    for (const cid of b.cases) {
+      const open = openRunsByCase.get(cid);
+      console.log(`     · ${cid}${open ? `  [进行中 ${open.run}，剩 ${open.todo} 条]` : ''}`);
+    }
+    if (b.arm_plan?.length) {
+      console.log(`     按臂合并执行顺序（跨本批用例一次切臂跑完）：`);
+      for (const a of b.arm_plan) console.log(`       ${a.arm} [${a.label}]：${a.cases.map(x => `${x.case}(${x.expects.join(',')})`).join(' · ')}`);
+    }
+  }
+  if (opened) {
+    console.log(`\n▶️  已批量开跑（session=${sessionUsed}）：新开 ${opened.length} 个运行${skipped.length ? `，复用已有 ${skipped.length} 个` : ''}`);
+    for (const x of opened) console.log(`   + [${x.batch}] ${x.case} → ${x.run}（${x.expects} 条断言）`);
+    for (const x of skipped) console.log(`   ↺ [${x.batch}] ${x.case} → 已有 ${x.run}（${x.why}）`);
+  } else if (outBatches.length) {
+    console.log(`\n批量开跑第一批：acceptkit batch ${D} --open ${outBatches[0].id}`);
+  }
+}
+
 // ════════════ 循环：下一步做什么 ════════════
 // 卡片是已有状态的投影，由 core/next.mjs 从磁盘算出、不存盘。评审单自检用和 plan check 同一套（含平台、用例质量）。
-function cmdNext() {
+async function cmdNext() {
   const { pos } = parseArgs(process.argv.slice(3));
-  const D = pos[0] || die('用法：acceptkit next <需求> [--json]');
+  let D = pos[0] ? String(pos[0]) : null;
+  let locatedBy = null;
+  if (!D) {
+    const loc = await locateDemandForCwd(ROOT, { cwd: process.cwd(), pack: PACK, cfg: CFG, userCfg: readUserConfig(), helpers: HELPERS });
+    if (loc.activeMatches.length === 1) {
+      D = loc.activeMatches[0].id;
+      locatedBy = loc.activeMatches[0].reasons.join('；');
+    } else if (loc.activeMatches.length > 1) {
+      die(`当前工作目录匹配到多条进行中的需求，请显式指定：acceptkit next <需求>\n`
+        + loc.activeMatches.map(m => `  · ${m.id}  ${m.title}（${m.reasons.join('；')}）`).join('\n'));
+    } else {
+      const hist = loc.historicalMatches.length
+        ? `\n历史绑定过已关闭需求：${loc.historicalMatches.map(m => `${m.id}（${DEMAND_STATUS_LABEL[m.status] || m.status}${m.superseded_by ? ` → ${m.superseded_by}` : ''}）`).join('、')}` : '';
+      die(`用法：acceptkit next [<需求>] [--json]（省略需求时按当前 git worktree / 外部识别器自动定位，当前目录未绑定活跃需求）${hist}`);
+    }
+  }
   const planErrors = plan => [...checkPlan(plan, opsIndexForPlan(), knownCaseNames()).errs, ...planPlatformErrors(plan), ...planQuality(plan).errs];
   let cards;
   try { cards = nextCards(ROOT, String(D), { planErrors }); } catch (e) { die(e.message); }
-  if (JSON_MODE) return { demand: String(D), cards };
+  if (JSON_MODE) return { demand: String(D), ...(locatedBy ? { located_by: locatedBy } : {}), cards };
+  if (locatedBy) console.log(`📍 自动定位需求 ${D}（${locatedBy}）`);
+  const dMeta = knownDemands().get(D);
+  if (dMeta && !isDemandActive(dMeta)) {
+    console.log(`需求 ${D} 已关闭（${DEMAND_STATUS_LABEL[dMeta.status] || dMeta.status}${dMeta.superseded_by ? ` → 请看 ${dMeta.superseded_by}` : ''}）：${dMeta.close_why || ''}`);
+    return;
+  }
   console.log(formatCards(String(D), cards));
+}
+
+// ════════════ wait：等 owner 在看板上答 ════════════
+// 只剩等人的卡片时执行者把问题交出去就停了；owner 在看板上答完，没有人叫醒它，测试一直不开（12-01 用户：答完 pending 的问题，预期 AI 自己开始测）。
+// wait 阻塞到出现执行者能做的卡片（或全做完）再返回 next 的卡片。看板的写入口会落 state/decide-log.jsonl，一变就重算；
+// 另外每 20 秒兜底重算一次（owner 也可能改了别的记录）。同一需求只留一个在等：新的一次顶掉旧的，旧的返回 replaced。
+async function cmdWait({ pos, opt }) {
+  const D = String(pos[0] || die('用法：acceptkit wait <需求> [--timeout 秒] [--json]'));
+  const limit = Math.min(Number(opt.timeout) > 0 ? Number(opt.timeout) : 1800, 6 * 3600) * 1000;
+  const planErrors = plan => [...checkPlan(plan, opsIndexForPlan(), knownCaseNames()).errs, ...planPlatformErrors(plan), ...planQuality(plan).errs];
+  const calc = () => { try { return nextCards(ROOT, D, { planErrors }); } catch (e) { die(e.message); } };
+  const ready = cs => !cs.length || cs.some(c => c.kind !== 'attention');
+  const asks = cs => cs.filter(c => c.kind === 'attention').map(c => c.title);
+  const done = (woke, cs, extra = {}) => {
+    if (!JSON_MODE) console.log((woke === 'timeout' ? '还没人答，要接着等就再跑一次 wait\n' : woke === 'replaced' ? '同一需求又起了一个 wait，这个退出\n' : '') + formatCards(D, cs));
+    return { demand: D, woke, ...extra, cards: cs };
+  };
+  const first = calc();
+  if (ready(first)) return done('ready', first);
+  const pidf = waitPidFile(ROOT, D);
+  mkdirSync(dirname(pidf), { recursive: true });
+  writeFileSync(pidf, String(process.pid));
+  const log = join(ROOT, 'state', 'decide-log.jsonl');
+  const stamp = () => { try { const s = statSync(log); return s.mtimeMs + ':' + s.size; } catch { return '-'; } };
+  const t0 = Date.now(), before = asks(first);
+  let seen = stamp(), last = t0, cs = first;
+  try {
+    while (Date.now() - t0 < limit) {
+      await new Promise(r => setTimeout(r, 2000));
+      let mine = ''; try { mine = readFileSync(pidf, 'utf8').trim(); } catch { /* 被删：照样等 */ }
+      if (mine && mine !== String(process.pid)) return done('replaced', cs);
+      const now = stamp();
+      if (now === seen && Date.now() - last < 20000) continue;
+      seen = now; last = Date.now(); cs = calc();
+      // answered 只在真有等人的事答掉了时写；只是出现了执行者能做的新卡（比如核对到期）写 ready —— 执行者别以为 owner 答了
+      if (ready(cs)) { const left = new Set(asks(cs)), gone = before.filter(x => !left.has(x)); return done(gone.length ? 'answered' : 'ready', cs, gone.length ? { answered: gone } : {}); }
+    }
+    return done('timeout', calc());
+  } finally { try { if (readFileSync(pidf, 'utf8').trim() === String(process.pid)) unlinkSync(pidf); } catch { /* 已被顶掉 */ } }
 }
 
 // ════════════ context：执行到某个节点时，这一步需要的经验 ════════════
@@ -4908,6 +5819,196 @@ function consultOf(run, eid) {
       `自己答不了的才问 owner（写成他能拍板的问题）：acceptkit blockers ${D || '<D>'} ${qa}`,
     ] };
 }
+// ── scope：写用例之前的研究（core/scope.mjs）。要覆盖的代码清单 + 调用关系清单 → 用例声明 covers → 评审单对账 ──
+// 拿 MR 的代码（拉分支、取 diff）是宿主 agent 的事：这里只收两个 commit（--range）或一份 patch（--patch）
+function scopeRepos(D, opt) {
+  const given = asList(opt.repo).map(s => { const [name, ...p] = s.split('='); return { name, path: p.join('=') }; });
+  const repos = (given.length ? given : (loadRounds(ROOT, D)?.repos || [])).filter(r => r.path && existsSync(r.path));
+  if (!repos.length) die(`不知道被测仓在哪：--repo <名>=<路径>（可给多个），或先 acceptkit round repos ${D} --repo <名>=<路径>`);
+  return repos;
+}
+function cmdScope({ pos, opt }) {
+  rejectUnknownFlags(opt, ['range', 'patch', 'skip', 'unskip', 'depth', 'also', 'audit', 'q', 'ok', 'risk', 'defer', 'refs-path', 'no-refs', 'new', 'timeout',
+    'consult', 'var', 'chain', 'entry', 'path', 'know', 'no-know', 'evidence', 'test', 'doc', 'cmd', 'note', 'user']);
+  if (pos[0] === 'know') return scopeKnow(pos.slice(1), opt);
+  const D = pos[0];
+  if (!D) die('用法：acceptkit scope <需求> --range <base>..<head> [--repo <名>=<路径>] [--also <名>=<路径>] | --patch <文件> --repo <名>=<路径>   研究这次改动要覆盖什么（--also：只查引用的参考仓，如宿主）\n'
+    + '       acceptkit scope <需求>                         看清单和覆盖对账\n'
+    + '       acceptkit scope <需求> --skip <编号> --why ".."  这一项不测（理由列给 owner 看）\n'
+    + '       acceptkit scope <需求> --unskip <编号>         撤回不测（后来找到办法测了）\n'
+    + '       acceptkit scope <需求> --audit <编号> --q 1,2 --ok --why ".." --evidence <文件>:<行>|<运行> | --q 3 --risk --case <用例> --expect <预期>   删段五问逐题记答案\n'
+    + '       acceptkit scope <需求> --chain <编号> --entry ".." --path ".." --case <用例> [--know <知识> | --no-know ".."]   有存活调用方的删段认领运行期链路\n'
+    + '       acceptkit scope <需求> --consult <知识> [--var 名=值]   读一份登记的关联知识（输出落盘）\n'
+    + '       acceptkit scope know list | add --id <名> --doc <文件>|--cmd "<只读查询命令>" --note ".." [--user] | rm <名> [--user]   登记用例研究的关联知识');
+  // 读一份关联知识：文档快照 / 命令输出落盘，记进研究；宿主读输出、据此出用例
+  if (opt.consult) {
+    const s = SCOPE.loadScope(ROOT, D) || die(`${D} 还没做过研究：先 acceptkit scope ${D} --range <base>..<head>`);
+    const src = RK.knowledgeSources(ROOT).find(x => x.id === String(opt.consult)) || die(`没有登记关联知识 ${opt.consult}：acceptkit scope know list`);
+    const vars = Object.fromEntries(asList(opt.var).map(x => { const i = x.indexOf('='); return i > 0 ? [x.slice(0, i), x.slice(i + 1)] : die(`--var 写成 名=值：${x}`); }));
+    let rec; try { rec = RK.consultKnowledge(ROOT, D, src, vars, { timeoutMs: (Number(opt.timeout) || 120) * 1000 }); } catch (e) { die(e.message); }
+    const { excerpt, ...keep } = rec; (s.consulted ||= []).push({ ...keep, by: opt.by && opt.by !== true ? String(opt.by) : 'executor' });
+    writeFileSync(SCOPE.scopePath(ROOT, D), JSON.stringify(s, null, 1) + '\n');
+    const card = { kind: 'scope_consult', demand: D, ...rec, note: `全文在 ${rec.file}：读它，对每个删段记下用了哪条（scope ${D} --chain <编号> … --know ${src.id}）${rec.exit ? `；命令退出码 ${rec.exit}，不算读成功，先查原因` : ''}` };
+    if (JSON_MODE) return card;
+    console.log(`✓ 关联知识 ${src.id}（${src.note}）读完：${rec.bytes} 字节 → ${rec.file}${rec.exit ? `（退出码 ${rec.exit}）` : ''}\n${excerpt}${rec.bytes > excerpt.length ? '\n…（只显示开头，全文见上面的文件）' : ''}`); return;
+  }
+  // 有存活调用方的删段：认领入口、链路和真实触发它的用例（工具不判断要不要测，只核对认领齐不齐）
+  if (opt.chain) {
+    const s = SCOPE.loadScope(ROOT, D) || die(`${D} 还没做过研究`);
+    const ids = asList(opt.chain), entry = String(opt.entry || '').trim(), path = String(opt.path || '').trim(), cs = asList(opt.case);
+    const usage = `用法：acceptkit scope ${D} --chain <编号> --entry "<真实入口：用户动作 / 系统事件>" --path "<入口 → … → 被删处>" --case <用例>[,<用例>] [--know <关联知识> | --no-know "<为什么用不上>"]`;
+    if (entry.length < 4 || path.length < 4 || !cs.length) die(usage);
+    for (const id of ids) { const it = s.items.find(i => i.id === id) || die(`${id} 不在研究清单里`);
+      if (!SCOPE.CHAIN_CHANGES.has(it.change)) die(`${id} 不是删段，不用认领链路`); }
+    for (const c of cs) tryLoadCase(c) || die(`没有用例 ${c}`);
+    const srcs = RK.knowledgeSources(ROOT), know = asList(opt.know), noKnow = opt['no-know'] && opt['no-know'] !== true ? String(opt['no-know']).trim() : '';
+    const read = new Set((s.consulted || []).filter(c => c.kind === 'doc' || c.exit === 0).map(c => c.id));
+    for (const k of know) { if (!srcs.some(x => x.id === k)) die(`没有登记关联知识 ${k}`); if (!read.has(k)) die(`关联知识 ${k} 这次研究还没读：acceptkit scope ${D} --consult ${k}`); }
+    if (srcs.length && !know.length && noKnow.length < 6) die(`登记了关联知识（${srcs.map(x => x.id).join(' ')}）：--know <用了哪条>，或 --no-know "<为什么这一项用不上>"`);
+    for (const id of ids) (s.chain ||= {})[id] = { entry, path, cases: cs, know, no_know: noKnow || undefined, by: opt.by && opt.by !== true ? String(opt.by) : 'executor', at: new Date().toISOString() };
+    writeFileSync(SCOPE.scopePath(ROOT, D), JSON.stringify(s, null, 1) + '\n');
+    const card = { kind: 'scope_chain', demand: D, ids, entry, path, cases: cs, know, note: `用例的 covers 里要有 ${ids.join(' ')}，预期写稳定性判据：${SCOPE.STABILITY_CRITERIA.join(' / ')}；plan check 对账` };
+    if (JSON_MODE) return card; console.log(`✓ ${ids.join(' ')} 链路：${entry} ⇒ ${path}，由 ${cs.join(' ')} 真实触发${know.length ? `（用了 ${know.join(' ')}）` : ''}\n  ${card.note}`); return;
+  }
+  // 删段五问：每个删段切点逐题记答案（留下来的调用链在这一点上稳不稳），由 plan check 核对
+  if (opt.audit) {
+    const s = SCOPE.loadScope(ROOT, D) || die(`${D} 还没做过研究`);
+    const usage = `用法：acceptkit scope ${D} --audit <编号> --q 1,2 --ok --why "<为什么这一点不受影响>"  |  --audit <编号> --q 3 --risk --case <用例> --expect <预期>（这一点会出事，由这条预期抓）`;
+    const ids = asList(opt.audit), qs = asList(opt.q).map(Number);
+    if (!qs.length || qs.some(q => !(q >= 1 && q <= SCOPE.CUT_QUESTIONS.length))) die(usage);
+    for (const id of ids) { const it = s.items.find(i => i.id === id) || die(`${id} 不在研究清单里`); if (it.change !== 'cut') die(`${id} 不是删段（删了一段、函数还留着），不用过五问`); }
+    let ans;
+    if (opt.ok && !opt.risk && !opt.defer) { const why = String(opt.why || '').trim(); if (why.length < 8) die('--ok 要带 --why 写清为什么这一点不受影响（例：删的分支只在规则命中时走，返回值由下面一行兜住）');
+      // 「不受影响」要指得出来：代码里兜住它的那一行，或证明它的那次运行
+      const ev = opt.evidence && opt.evidence !== true ? String(opt.evidence) : ''; const p = SCOPE.evidenceProblem(ROOT, s, ev);
+      if (p) die(`--ok 要带 --evidence <文件>:<行>（兜住这一点的代码）或 <运行 id>（跑出来的证据）：${p}`); ans = { ok: true, why, evidence: ev }; }
+    else if (opt.risk && !opt.ok) { const cs = String(opt.case || ''), ex = String(opt.expect || ''); if (!cs || !ex) die(usage); const c = tryLoadCase(cs) || die(`没有用例 ${cs}`);
+      const has = []; walk(c.tree, n => (n.expect || []).forEach(e => has.push(e.id))); if (!has.includes(ex)) die(`用例 ${cs} 里没有预期 ${ex}`); ans = { risk: true, case: cs, expect: ex }; }
+    // 读代码判不了、要 owner 定的：挂到评审单上的 finding（F 项），owner 看评审单时一起看到；不能空着挂不出去
+    else if (opt.defer) { const fid = String(opt.defer), why = String(opt.why || '').trim(); let pl = null; try { pl = loadPlan(ROOT, D); } catch {}
+      if (!(pl?.findings || []).some(f => f.id === fid)) die(`${D} 的评审单上没有 ${fid}：先 plan finding ${D} 记下要 owner 定的事`); if (why.length < 8) die('--defer 要带 --why：为什么读代码判不了'); ans = { defer: fid, why }; }
+    else die(usage);
+    for (const id of ids) for (const q of qs) ((s.audit ||= {})[id] ||= {})[q] = { ...ans, by: opt.by && opt.by !== true ? String(opt.by) : 'executor', at: new Date().toISOString() };
+    writeFileSync(SCOPE.scopePath(ROOT, D), JSON.stringify(s, null, 1) + '\n');
+    if (JSON_MODE) return { kind: 'scope_audit', demand: D, ids, q: qs, answer: ans };
+    console.log(`✓ ${ids.join(' ')} 第 ${qs.join('、')} 问：${ans.ok ? `不受影响（${ans.why}）` : ans.defer ? `交 ${ans.defer} 等 owner 定（${ans.why}）` : `会出事，由 ${ans.case} 的 ${ans.expect} 抓`}`); return;
+  }
+  // 撤回不测：先 skip 后来找到了端上读法（例：补了观测操作），没有撤回只能手改研究文件
+  if (opt.unskip) {
+    const s = SCOPE.loadScope(ROOT, D) || die(`${D} 还没做过研究`);
+    const ids = asList(opt.unskip), miss = ids.filter(id => !s.skipped?.[id]); if (miss.length) die(`${miss.join(' ')} 没有记为不测`);
+    for (const id of ids) delete s.skipped[id];
+    writeFileSync(SCOPE.scopePath(ROOT, D), JSON.stringify(s, null, 1) + '\n');
+    if (JSON_MODE) return { kind: 'scope_unskip', demand: D, ids }; console.log(`✓ ${ids.join(' ')} 撤回不测，要有用例覆盖`); return;
+  }
+  if (opt.skip) {
+    const s = SCOPE.loadScope(ROOT, D) || die(`${D} 还没做过研究：acceptkit scope ${D} --range <base>..<head>`);
+    const ids = asList(opt.skip), why = String(opt.why || '').trim();
+    if (why.length < 8) die('--why 写清为什么这一项不用测（例：只改了日志文案、只在测试代码里），owner 会看到');
+    for (const id of ids) if (!s.items.some(i => i.id === id)) die(`${id} 不在研究清单里：acceptkit scope ${D}`);
+    // 有存活生产调用方的删段：留下来的调用链在端上跑得到（不崩 / 回调回来 / 下游收到），只能认领用例
+    const chainIds = new Set(SCOPE.chainItems(s).map(i => i.id)), live = ids.filter(id => chainIds.has(id));
+    if (live.length) die(`${live.join(' ')} 是删段，还有存活的生产调用方：不能跳过。认领运行期链路和真实触发它的用例：acceptkit scope ${D} --chain <编号> --entry ".." --path ".." --case <用例>`);
+    const test = opt.test && opt.test !== true ? String(opt.test) : '';
+    { const p = SCOPE.skipReasonProblem(why, test); if (p) die(p); }
+    if (test) { const p = SCOPE.evidenceProblem(ROOT, s, test); if (p) die(`--test ${p}`); }
+    for (const id of ids) (s.skipped ||= {})[id] = { why, test: test || undefined, by: opt.by && opt.by !== true ? String(opt.by) : 'executor', at: new Date().toISOString() };
+    writeFileSync(SCOPE.scopePath(ROOT, D), JSON.stringify(s, null, 1) + '\n');
+    const card = { kind: 'scope_skip', demand: D, ids, why, note: 'plan check 会把不测的项和理由列给 owner 看' };
+    if (JSON_MODE) return card; console.log(`✓ ${ids.join(' ')} 记为不测：${why}（plan check 列给 owner 看）`); return;
+  }
+  if (opt.range || opt.patch) {
+    const repos = scopeRepos(D, opt);
+    let list;
+    if (opt.patch) {
+      if (repos.length !== 1) die('--patch 只对应一个仓：配 --repo <名>=<路径>');
+      const f = String(opt.patch); if (!existsSync(f)) die(`patch 文件不存在：${f}`);
+      list = [{ ...repos[0], patch: readFileSync(f, 'utf8'), head: opt.range ? String(opt.range).split('..')[1] : 'HEAD' }];
+    } else {
+      const ranges = asList(opt.range), byRepo = Object.fromEntries(ranges.filter(x => x.includes('=')).map(x => x.split('=')));
+      const common = ranges.find(x => !x.includes('='));
+      list = repos.map(r => { const rg = byRepo[r.name] || common; if (!rg || !rg.includes('..')) return null; const [base, head] = rg.split('..'); return { ...r, base, head: head || 'HEAD' }; }).filter(Boolean);
+      if (!list.length) die('--range 写成 <base>..<head>（所有仓同一段），或 <仓名>=<base>..<head>（可给多个）');
+    }
+    // 参考仓：只查引用、不算改动（被测代码的调用方常在宿主仓里）
+    const also = asList(opt.also).map(x => { const [name, ...p] = x.split('='); return { name, path: p.join('=') }; });
+    for (const a of also) if (!a.path || !existsSync(a.path)) die(`--also 的仓不在：${a.name}=${a.path}`);
+    // 同一段改动已经有需求在研究：换个 id 再研究一遍是重复劳动（实测两个会话各编一个 id，两份研究抢同一块盘）
+    const revOf = (path, ref) => (spawnSync('git', ['rev-parse', ref], { cwd: path, encoding: 'utf8' }).stdout || '').trim();
+    if (!SCOPE.loadScope(ROOT, D) && !opt.new) { const dup = (existsSync(join(ROOT, 'state', 'plans')) ? readdirSync(join(ROOT, 'state', 'plans')).filter(f => f.endsWith('.json')).map(f => f.slice(0, -5)) : []).filter(x => x !== D).map(x => { try { return [x, loadPlan(ROOT, x)]; } catch { return null; } }).filter(Boolean)
+        .find(([, pl]) => (pl.code?.repos || []).some(cr => list.some(l => cr.base && cr.files && revOf(l.path, l.base) === cr.base && revOf(l.path, l.head) === cr.head)) || (pl.code?.range && list.some(l => `${l.base}..${l.head}` === pl.code.range)));
+      if (dup) die(`已有需求 ${dup[0]} 覆盖同一段改动（${dup[1].title || ''}）：用 acceptkit scope ${dup[0]} …；确实是另一件事，加 --new`); }
+    // 每个需求同时只跑一份研究：主仓一次研究可能跑很久，两份抢同一块盘谁都跑不完（实测）
+    const lockF = SCOPE.scopePath(ROOT, D).replace(/\.json$/, '.lock');
+    if (existsSync(lockF)) { let l = {}; try { l = JSON.parse(readFileSync(lockF, 'utf8')); } catch {}
+      let alive = false; try { process.kill(l.pid, 0); alive = true; } catch {}
+      if (alive) die(`${D} 的研究正在跑：pid ${l.pid}，开始于 ${l.at}（已 ${Math.round((Date.now() - Date.parse(l.at)) / 60000)} 分钟），命令 ${l.cmd}。等它跑完，或确认它卡死后 kill ${l.pid}`); }
+    mkdirSync(dirname(lockF), { recursive: true }); writeFileSync(lockF, JSON.stringify({ pid: process.pid, at: new Date().toISOString(), cmd: process.argv.slice(2).join(' ').slice(0, 300) }));
+    let s; try {
+      s = SCOPE.research(ROOT, D, list, { per: Number(opt.limit) || 30, by: opt.by && opt.by !== true ? String(opt.by) : null, also,
+        refsPaths: asList(opt['refs-path']).map(String), noRefs: !!opt['no-refs'], timeoutMs: (Number(opt.timeout) || 600) * 1000,
+        depth: opt.depth === undefined ? 3 : Math.max(0, Number(opt.depth) || 0), log: m => process.stderr.write(m + '\n') });
+    } finally { try { unlinkSync(lockF); } catch {} }
+    // 登记的关联知识：不带占位符的研究时直接读；带占位符的等宿主填值（卡片里点名）
+    const srcs = RK.knowledgeSources(ROOT), know = [];
+    for (const src of srcs) { if (src.vars.length) { know.push({ id: src.id, note: src.note, needs: src.vars.map(v => `--var ${v}=<值>`).join(' ') }); continue; }
+      try { const rec = RK.consultKnowledge(ROOT, D, src, {}, { timeoutMs: 120_000 }); const { excerpt, ...keep } = rec; (s.consulted ||= []).push({ ...keep, by: 'scope' }); know.push({ id: src.id, note: src.note, file: rec.file, bytes: rec.bytes, exit: rec.exit, excerpt: excerpt.slice(0, 1500) }); }
+      catch (e) { know.push({ id: src.id, note: src.note, error: e.message }); } }
+    if (srcs.length) writeFileSync(SCOPE.scopePath(ROOT, D), JSON.stringify(s, null, 1) + '\n');
+    const prod = s.items.filter(i => i.kind === 'prod');
+    const card = { kind: 'scope', demand: D, items: s.items.length, prod: prod.length, graph: s.graph.length, stats: s.stats, notes: s.notes, file: SCOPE.scopePath(ROOT, D),
+      note: `写用例前逐项过这份清单：生产代码的每一项都要有用例覆盖，或 scope ${D} --skip <编号> --why 写明不测的理由；`
+        + '调用关系里生产代码的调用方是真实触发的线索（从用户动作一路走到它）；每条用例写 covers 声明它覆盖哪几项、这一项坏了哪条预期会失败（clarify <用例> --covers K1=E2+E3）；被删的代码还有线上代码在调的不能跳过，按调用链认领到真实触发它的稳定性用例（scope --chain）；只有没人再调的才能 --skip，靠单测兜底的用 --test 指出来；'
+        + `写完 plan check ${D} 对账（没覆盖、编号不存在、用例没声明都会拦）`,
+      ...(s.items.some(i => i.change === 'cut') ? { cut: s.items.filter(i => i.change === 'cut').map(i => i.id), cut_questions: SCOPE.CUT_QUESTIONS,
+        cut_note: '标「删段」的项删了一段、函数还留着：调用方照旧在调它。逐项按五问过一遍留下来的调用链（调用方见调用关系），会出事的那一点写成预期并在 covers 的 fails 里点名；五问答「不受影响」要带 --evidence 指出兜住它的代码行' } : {}),
+      ...(SCOPE.chainItems(s).length ? { chains: SCOPE.chainItems(s).map(i => ({ id: i.id, where: `${i.file.split('/').pop()}#${i.symbol}`, callers: SCOPE.liveCallers(s, i).length, up: (s.upchains?.[i.id]?.paths || []).slice(0, 4).map(p => p.join(' ← ')), truncated: s.upchains?.[i.id]?.truncated || undefined })),
+        chain_note: `这些删段还有存活的生产调用方：不能 skip。每项从展开的调用链里找真实入口（用户动作 / 系统事件），写一条真实触发它的稳定性用例（预期：${SCOPE.STABILITY_CRITERIA.join(' / ')}），再 scope ${D} --chain <编号> --entry .. --path .. --case <用例>` } : {}),
+      ...(know.length ? { knowledge: know, knowledge_note: `登记了关联知识：读每份全文（file），用它找入口、补用例；带占位符的先 scope ${D} --consult <知识> --var 名=值。每个删段 --chain 时 --know 记下用了哪条` } : {}) };
+    if (JSON_MODE) return card;
+    console.log(`🔎 ${D} 改动研究：${s.stats.files} 个文件、${s.stats.hunks} 处改动 → ${s.items.length} 项（生产代码 ${prod.length} 项），调用关系 ${s.graph.length} 条`
+      + `${s.stats.cachedFiles ? `（${s.stats.cachedFiles} 个文件的切分复用了缓存）` : ''}`);
+    for (const i of s.items) {
+      const callers = s.graph.filter(g => g.to === i.id && g.kind === 'prod');
+      console.log(`  ${i.id.padEnd(4)} ${i.kind === 'prod' ? '' : `[${i.kind}] `}${i.change === 'cut' ? '[删段] ' : ''}${i.file}#${i.symbol}  +${i.added}/-${i.removed}${callers.length ? `  ← 被 ${callers.length} 处生产代码引用：${[...new Set(callers.map(g => `${g.file.split('/').pop()}#${g.caller}`))].slice(0, 3).join('，')}` : ''}`);
+    }
+    for (const n of s.notes) console.log(`  ⚠ ${n}`);
+    if (card.chains) { console.log(`\n  ${card.chains.length} 项是有存活调用方的删段：${card.chain_note}`); for (const c of card.chains.slice(0, 20)) { console.log(`    ${c.id} ${c.where}（${c.callers} 处存活调用方）`); for (const p of c.up) console.log(`      ↑ ${p}`); } }
+    if (card.knowledge) { console.log(`\n  关联知识：${card.knowledge_note}`); for (const k of card.knowledge) console.log(`    ${k.id}（${k.note}）${k.file ? ` → ${k.file}（${k.bytes} 字节${k.exit ? `，退出码 ${k.exit}` : ''}）` : k.needs ? `：要填 ${k.needs}` : `：读失败 ${k.error}`}`); }
+    if (card.cut) console.log(`\n  ${card.cut.length} 项是「删段」（${card.cut.slice(0, 12).join(' ')}${card.cut.length > 12 ? ' …' : ''}）：${card.cut_note}\n${card.cut_questions.map((q, k) => `    ${k + 1}. ${q}`).join('\n')}`);
+    console.log(`\n  ${card.note}\n  清单原文：${card.file}`);
+    return;
+  }
+  const s = SCOPE.loadScope(ROOT, D) || die(`${D} 还没做过研究：acceptkit scope ${D} --range <base>..<head> [--repo <名>=<路径>]`);
+  let plan = null; try { plan = loadPlan(ROOT, D); } catch { /* 没评审单也能看清单 */ }
+  const cases = plan ? [...planCases(plan)].map(name => ({ name, c: tryLoadCase(name) })).filter(x => x.c) : [];
+  const cov = SCOPE.coverageCheck(s, cases, { sources: RK.knowledgeSources(ROOT) });
+  if (JSON_MODE) return { kind: 'scope_coverage', demand: D, at: s.at, repos: s.repos, ...cov };
+  console.log(`🔎 ${D} 改动研究（${s.at.slice(0, 16).replace('T', ' ')}，${s.repos.map(r => `${r.name} ${r.base ? `${String(r.base).slice(0, 9)}..${String(r.head).slice(0, 9)}` : 'patch'}`).join('；')}）`);
+  for (const t of cov.table) console.log(`  ${t.id.padEnd(4)} ${t.by.length ? '✓' : t.skipped ? '–' : '✗'} ${t.kind === 'prod' ? '' : `[${t.kind}] `}${t.change === 'cut' ? '[删段] ' : ''}${t.item}${t.by.length ? `  ← ${t.by.join(' ')}` : t.skipped ? `  不测：${t.skipped}` : ''}`);
+  for (const e of cov.errs) console.log(`  ❌ ${e}`);
+  for (const w of cov.warns) console.log(`  ⚠ ${w}`);
+}
+
+// 登记用例研究的关联知识（项目 / 本机）：工具只登记、读取、核对用没用，不解读内容
+function scopeKnow(pos, opt) {
+  const sub = pos[0] || 'list';
+  if (sub === 'list') { const all = RK.knowledgeSources(ROOT);
+    if (JSON_MODE) return { kind: 'scope_knowledge', sources: all };
+    if (!all.length) { console.log('还没登记用例研究的关联知识：acceptkit scope know add --id <名> --doc <文件> | --cmd "<只读查询命令，可带 {名字} 占位符>" --note "<能回答什么>" [--user]'); return; }
+    for (const x of all) console.log(`  ${x.id.padEnd(16)} [${x.at === 'user' ? '本机' : '项目'}] ${x.doc ? `文档 ${x.doc}` : `命令 ${x.cmd}`} —— ${x.note}`); return; }
+  if (sub === 'add') {
+    const item = { id: String(opt.id || ''), ...(opt.doc ? { doc: String(opt.doc) } : {}), ...(opt.cmd ? { cmd: String(opt.cmd) } : {}), note: String(opt.note || '') };
+    const p = RK.knowledgeItemProblem(item); if (p) die(`登记不了：${p}\n用法：acceptkit scope know add --id <名> --doc <文件> | --cmd "<只读查询命令>" --note "<能回答什么>" [--user]`);
+    if (opt.user) RK.addUserKnowledge(item); else { try { addConfig(ROOT, 'research.knowledge', item); } catch (e) { die(e.message); } }
+    if (JSON_MODE) return { kind: 'scope_knowledge_add', item, at: opt.user ? 'user' : 'project' };
+    console.log(`✓ 登记关联知识 ${item.id}（${opt.user ? '本机' : '项目'}）：以后 scope 研究会读它，每个删段要记下用了哪条`); return; }
+  if (sub === 'rm') { const id = String(pos[1] || ''); if (!id) die('用法：acceptkit scope know rm <名> [--user]');
+    try { if (opt.user) RK.removeUserKnowledge(id); else removeConfig(ROOT, 'research.knowledge', id); } catch (e) { die(e.message); }
+    if (JSON_MODE) return { kind: 'scope_knowledge_rm', id }; console.log(`✓ 撤掉关联知识 ${id}`); return; }
+  die('用法：acceptkit scope know list | add … | rm <名> [--user]');
+}
+
 function cmdConsult({ pos, opt }) {
   // 用例评审时：consult <用例> [--node nX] 查触发方式（不用等开跑）；consult decide <T> 记 owner 改不改
   if (pos[0] === 'decide' || (pos[0] && !existsSync(resultPath(String(pos[0]))) && tryLoadCase(String(pos[0])))) return cmdConsultTrigger(pos, opt);
@@ -4971,9 +6072,10 @@ function consultTrigger(caseName, opt) {
 }
 function cmdConsultTrigger(pos, opt) {
   if (pos[0] === 'decide') {
-    const id = pos[1] || die('用法：acceptkit consult decide <T> --adopt|--reject --by <他> --quote "<原话>"');
+    const id = pos[1] || die('用法：acceptkit consult decide <T> --adopt --why "<为什么改得成>" | --reject --by <owner> --quote "<原话>"');
     if (!opt.adopt === !opt.reject) die('要么 --adopt 要么 --reject');
-    let p; try { p = TC.decideProposal(ROOT, String(id), { adopt: !!opt.adopt, by: opt.by && String(opt.by), quote: opt.quote && String(opt.quote) }); } catch (e) { die(e.message); }
+    if (opt.reject && (!opt.by || SELF_DECIDER.test(String(opt.by)))) die('不改 = 接受只验判定那一段的风险，只认 owner 本人：--by <他> --quote "<原话>"；先登记 finding 问他（改得成就自己 --adopt --why …）');
+    let p; try { p = TC.decideProposal(ROOT, String(id), { adopt: !!opt.adopt, by: opt.by && !SELF_DECIDER.test(String(opt.by)) ? String(opt.by) : null, quote: opt.quote && String(opt.quote), why: opt.why && String(opt.why) }); } catch (e) { die(e.message); }
     if (JSON_MODE) return p;
     console.log(`✓ ${p.id} ${p.status === 'adopted' ? '改成真实触发' : '不改'}（${p.decided_by}：「${p.quote}」）`);
     if (p.status === 'adopted') console.log(`  接着：${p.prep ? `先${p.prep}；` : ''}把它登记成操作并标真实触发（acceptkit ops set <op> --platform P --how … --input real），用例 ${p.case} 的 ${p.node} 挂上这个 op_id，plan recheck --why 记下`);
@@ -5075,7 +6177,15 @@ function cmdAsk({ pos, opt }) {
 const CLARIFY_USAGE = '用法：acceptkit clarify <用例> [--run <运行>] --json            看哪里不清晰、那次执行的事实\n'
   + '       acceptkit clarify <用例> --node <nX> --op "进入「…」页，点击「…」" [--param 名=值 …] [--op-id <操作>] [--run <运行>]\n'
   + '       acceptkit clarify <用例> --expect <E> --see "进入「…」页" --see "看「…」这一行是不是 …" [--run <运行>]\n'
-  + '       acceptkit clarify <用例> --unexecutable --why "<为什么做不了，至少 10 字>" [--run <运行>]';
+  + '       acceptkit clarify <用例> --unexecutable --why "<为什么做不了，至少 10 字>" --fix "<要补什么才能跑、谁来补>" [--recommend "<移出还是保留、为什么>"] [--run <运行>]\n'
+  + '       acceptkit clarify <用例> --executable --why "<补了什么>"\n'
+  + '       acceptkit clarify <用例> --covers K1=E2+E3,K3=E5 [--demand <需求>]  声明覆盖范围：scope 研究的编号 = 这一项坏了会失败的预期\n'
+  + '       acceptkit clarify <用例> --precondition-set <序号|new> --text … --how op:<操作>|manual --why … | --precondition-rm <序号>\n'
+  + '       acceptkit clarify <用例> --node <nX> --input real|mock-global|injected --why … [--mock 字段 --scope global|call-site|tool] [--real-twin <E>]\n'
+  + '       acceptkit clarify <用例> --node <nX> --danger <publish|delete|…> --confirm "<谁同意的>" | --clear-params\n'
+  + '       acceptkit clarify <用例> --waive <检查编号> --why … [--expect <E>] [--by <owner> --quote "<原话>"]\n'
+  + '       acceptkit clarify <用例> --add-node … | --remove-node <nX> --why … | --move-under <nX> | --add-expect … | --remove-expect <E> --why …\n'
+  + '       acceptkit clarify <用例> --expect <E> --because-from step --because-step <nX> --because-input … --why …   （每项的参数以 acceptkit protocol 里 clarify 的定义为准）';
 function clarifyFacts(c, runId) {
   if (!runId || !existsSync(resultPath(runId))) return null;
   const r = loadResult(runId), journal = RP.journalOf(ROOT, runId);
@@ -5094,10 +6204,49 @@ function cmdClarify({ pos, opt }) {
   // 节点认位置编号（n1.2）也认稳定 id（nid）：位置编号挪了节点就变，评审记录和改法命令用的是 nid
   const findNode = id => { let hit = null; (function w(ns, p) { (ns || []).forEach((n, i) => { const pos = `${p}${i + 1}`; if (pos === id || n.nid === id) hit = n; w(n.children, `${pos}.`); }); })(raw.tree, 'n'); return hit; };
   const findExp = id => { let hit = null; (function w(ns) { (ns || []).forEach(n => { (n.expect || []).forEach(e => { if (e.id === id) hit = e; }); w(n.children); }); })(raw.tree); return hit; };
+  // 声明覆盖范围（scope 研究的编号）：编号要在用例所属需求的研究清单里
+  if (opt.covers) {
+    // --covers K3=E2+E3,K5：等号后面是「这一项坏了会失败的预期」
+    const parsed = asList(opt.covers).map(x => { const [id, f] = x.split('='); return f ? { id, fails: f.split('+').filter(Boolean) } : id; });
+    const ids = parsed.map(x => typeof x === 'string' ? x : x.id), Ds = opt.demand ? [String(opt.demand)] : demandsOfCase(c.case);
+    const known = new Set(Ds.flatMap(D => (SCOPE.loadScope(ROOT, D)?.items || []).flatMap(i => [i.id, i.key])));
+    const bad = ids.filter(x => !known.has(x));
+    if (!known.size) die(`用例所属需求（${Ds.join(' ') || '没有评审单引用它'}）还没做改动研究：acceptkit scope <需求> --range <base>..<head>`);
+    if (bad.length) die(`这些编号不在研究清单里：${bad.join(' ')}（acceptkit scope ${Ds[0]} 看清单）`);
+    const eids = new Set(allExpects(raw).map(e => e.id)), noE = parsed.flatMap(x => typeof x === 'string' ? [] : x.fails).filter(e => !eids.has(e));
+    if (noE.length) die(`用例里没有这些预期：${noE.join(' ')}`);
+    stamp('covers', raw.covers || null); raw.covers = parsed;
+    const out = save(); if (JSON_MODE) return out; console.log(`✓ ${c.case} 覆盖 ${parsed.map(x => typeof x === 'string' ? `${x}（没写坏了哪条预期会失败）` : `${x.id}→${x.fails.join('+')}`).join(' ')}`); return;
+  }
   if (opt.unexecutable) {
     const why = String(opt.why || '').trim(); if (why.length < 10) die('判不可执行要写清为什么做不了（--why，至少 10 字）：例「这一步在真实世界里没有入口，业务方确认（finding F12）」');
-    stamp('unexecutable', raw.unexecutable || null); raw.unexecutable = { why, at: new Date().toISOString(), run: runId };
+    // 判了不可执行要问 owner 移出还是保留：「保留」的后果就是要补什么，不写他没法比
+    const fix = String(opt.fix || '').trim(); if (fix.length < 4) die('判不可执行还要写 --fix "<要补什么才能跑、谁来补>"：owner 要据此定移出这次验收还是保留等补齐');
+    stamp('unexecutable', raw.unexecutable || null);
+    raw.unexecutable = { why, fix, ...(opt.recommend ? { recommend: String(opt.recommend) } : {}), at: new Date().toISOString(), run: runId };
     const out = save(); if (JSON_MODE) return out; console.log(`✓ ${c.case} 判成不可执行；这是验的范围变了，plan recheck 时写理由，需求页会列给 owner`); return;
+  }
+  // 补齐了、能跑了：清掉不可执行（owner 定了保留的那条，清掉后照常派运行）
+  if (opt.executable) {
+    if (!raw.unexecutable) die(`${c.case} 没判不可执行`);
+    const why = String(opt.why || '').trim(); if (why.length < 6) die('清掉不可执行要写 --why "<补了什么、现在为什么能跑>"');
+    stamp(`恢复可执行：${why}`, raw.unexecutable); delete raw.unexecutable;
+    const out = save(); if (JSON_MODE) return out; console.log(`✓ ${c.case} 恢复可执行，照 next 开运行`); return;
+  }
+  // 用例资产退役：已有新验收形态替代或机制已下线时标为 retired，防止后续需求再 --reuse 复活旧账
+  if (opt.retire) {
+    const why = String(opt.why || '').trim(); if (why.length < 6) die('退役用例要写 --why "<为什么退役>"（至少 6 字）');
+    const replacedBy = opt['replaced-by'] ? String(opt['replaced-by']).trim() : null;
+    if (replacedBy && !tryLoadCase(replacedBy)) die(`--replaced-by ${replacedBy} 对应的用例不存在`);
+    stamp(`退役：${why}`, raw.retired || null);
+    raw.retired = { at: new Date().toISOString(), by: opt.by ? String(opt.by) : 'owner', why, ...(replacedBy ? { replaced_by: replacedBy } : {}) };
+    const out = save(); if (JSON_MODE) return out; console.log(`✓ ${c.case} 已标为退役${replacedBy ? `（替代用例：${replacedBy}）` : ''}，后续需求不再允许 --reuse`); return;
+  }
+  if (opt.unretire) {
+    if (!raw.retired) die(`${c.case} 没有标为退役`);
+    const why = String(opt.why || '').trim(); if (why.length < 6) die('恢复退役用例要写 --why "<为什么重新启用>"');
+    stamp(`取消退役：${why}`, raw.retired); delete raw.retired;
+    const out = save(); if (JSON_MODE) return out; console.log(`✓ ${c.case} 已取消退役，可重新复用`); return;
   }
   // 删一条断言：验的范围变了（plan recheck 时写理由、列给 owner），删前的样子留底；别的断言 input.real_twin 指向它的一并清掉
   if (opt['remove-expect']) {
@@ -5185,6 +6334,44 @@ function cmdClarify({ pos, opt }) {
     n.kind = k;
     const out = save(); if (JSON_MODE) return out; console.log(`✓ ${opt.node} → ${k === 'group' ? '分组标题' : '动作'}`); return;
   }
+  // 手写字段说清范围（Q34）：一项一项登记 { field, scope, why }；call-site 字段还要 --real-twin 指向同用例里一条真实触发的预期
+  if ((opt.node || opt.expect) && (opt.mock || opt['real-twin']) && !opt.input) {
+    const host = opt.node ? (findNode(String(opt.node)) || die(`用例 ${c.case} 里没有节点 ${opt.node}`)) : (findExp(String(opt.expect)) || die(`没有断言 ${opt.expect}`));
+    const inp = typeof host.input === 'string' ? { from: host.input } : { ...(host.input || {}) };
+    stamp(`${opt.node ? `node ${opt.node}` : `expect ${opt.expect}`} 手写字段范围`, { input: host.input ?? null });
+    const fields = asList(opt.mock);
+    if (fields.length) {
+      const scope = String(opt.scope || '');
+      if (!['global', 'call-site', 'tool'].includes(scope)) die('--scope 只能是 global（全局信号）/ call-site（调用点上的字段）/ tool（操作自己的参数，不进被测系统的输入）');
+      const why = String(opt.why || '').trim(); if (why.length < 6) die('写 --why：这个字段为什么手写、取值依据是什么');
+      inp.mocks = [...[].concat(inp.mocks || []).filter(m => !fields.includes(m.field)), ...fields.map(field => ({ field, scope, why }))];
+    }
+    if (opt['real-twin']) { const t = String(opt['real-twin']); if (!findExp(t)) die(`real_twin 指向的 ${t} 不在这条用例里`); inp.real_twin = t; }
+    host.input = inp;
+    const out = save(); if (JSON_MODE) return out; console.log(`✓ ${opt.node || opt.expect} 记下手写字段${fields.length ? ` ${fields.join('、')}（${opt.scope}）` : ''}${opt['real-twin'] ? `，真实对照 ${opt['real-twin']}` : ''}`); return;
+  }
+  // 豁免一条检查：写在用例上（或 --expect 那条预期上）。接受风险类（规则 waiveNeeds=owner）要 owner 原话，执行者自己的理由盖不掉
+  if (opt.waive) {
+    const rule = String(opt.waive), def = [...QRULES, ...(PACK.qualityRules || [])].find(r => r.id === rule) || die(`没有检查 ${rule}`);
+    const why = String(opt.why || '').trim() || die('缺 --why（为什么这条用例可以例外）');
+    const entry = { rule, why };
+    if (def.waiveNeeds === 'owner') {
+      if (!String(opt.by || '').trim() || !String(opt.quote || '').trim()) die(`${rule} 是接受风险类的检查，豁免要 owner 原话：--by <owner> --quote "<他的原话>"（没有原话就先 acceptkit ask 问他）`);
+      Object.assign(entry, { by: String(opt.by), quote: String(opt.quote) });
+    }
+    const host = opt.expect ? (findExp(String(opt.expect)) || die(`用例 ${c.case} 里没有预期 ${opt.expect}`)) : raw;
+    stamp(`${opt.expect ? `expect ${opt.expect}` : 'case'} 豁免 ${rule}`, { quality_waive: host.quality_waive || null });
+    host.quality_waive = [...[].concat(host.quality_waive || []).filter(w => w.rule !== rule), entry];
+    const out = save(); if (JSON_MODE) return out; console.log(`✓ ${opt.expect || '用例'} 豁免 ${rule}${entry.quote ? `（${entry.by} 原话）` : ''}`); return;
+  }
+  // 危险动作标记（Q06）：外发 / 破坏性的一步写成结构化字段，执行前就知道要谁点头；只写在文字里，执行到一半才发现要停下等人
+  if (opt.node && opt.danger) {
+    const n = findNode(String(opt.node)) || die(`用例 ${c.case} 里没有节点 ${opt.node}`), k = String(opt.danger);
+    const confirm = String(opt.confirm || '').trim() || die('缺 --confirm "执行前要谁点头、为什么能做"（例：执行者自己，只发给自己可见的内容）');
+    stamp(`node ${opt.node} 危险标记`, { danger: n.danger || null });
+    n.danger = { kind: k, confirm };
+    const out = save(); if (JSON_MODE) return out; console.log(`✓ ${opt.node} 标了危险动作 ${k}：${confirm}`); return;
+  }
   if (opt.node && (opt.config || opt['no-config'])) {
     const n = findNode(String(opt.node)) || die(`用例 ${c.case} 里没有节点 ${opt.node}`), sets = loadConfigSets(ROOT);
     const add = asList(opt.config), drop = new Set(asList(opt['no-config']));
@@ -5259,7 +6446,7 @@ function cmdClarify({ pos, opt }) {
     if (!['real', 'mock-global', 'injected'].includes(from)) die('--input 只能是 real / mock-global / injected');
     if (CR.kindOf(n) === 'group') die(`${opt.node} 是分组标题，不是一步：触发来源写在它下面的动作上`);
     const why = String(opt.why || '').trim(); if (!why) die('写 --why：为什么是这种触发（注入的写为什么造不出真实输入）');
-    stamp(`node ${opt.node} 触发来源 → ${from}`, { input: n.input ?? null }); n.input = { from, why };
+    stamp(`node ${opt.node} 触发来源 → ${from}`, { input: n.input ?? null }); n.input = { ...(n.input && typeof n.input === 'object' ? n.input : {}), from, why };
     const out = save(); if (JSON_MODE) return out; console.log(`✓ ${opt.node} 触发来源：${from}`); return;
   }
   if (opt.expect && opt.input && !opt['observe-op'] && !opt.see) {
@@ -5322,9 +6509,11 @@ function cmdClarify({ pos, opt }) {
     const n = findNode(String(opt.node)) || die(`用例 ${c.case} 里没有节点 ${opt.node}（编号见 acceptkit clarify ${c.case} --json）`);
     const next = { ...n, ...(opt.op ? { op: String(opt.op) } : {}), ...(opt['op-id'] ? { op_id: String(opt['op-id']) } : {}) };
     if (opt.param) next.params = Object.fromEntries([].concat(opt.param).map(String).map(x => { const i = x.indexOf('='); if (i < 1) die(`--param 写成 名=值（写了 ${x}）`); return [x.slice(0, i), x.slice(i + 1)]; }));
+    // 换了操作，旧操作的参数留着会被当成这一步手写的输入（Q34）、也误导看的人：要能整个去掉
+    if (opt['clear-params']) { if (opt.param) die('--clear-params 和 --param 只能二选一'); delete next.params; }
     const k = caseClarity({ case: c.case, platform: c.platform, tree: [{ ...next, expect: [], children: [] }] }, ops);   // 带平台：只登记了某一端人看步骤的操作才认得出
     if (k.steps.length) die(`这样写还是不清晰：${k.steps[0].msg}\n   写成「动作 + 对象」：进入「…」页、点击「…」、在「…」输入 …，命令写在反引号里；常用的挂 --op-id（操作要有人看的步骤：ops set <op> --human …）`);
-    stamp(`node ${opt.node}`, { op: n.op, op_id: n.op_id, params: n.params }); Object.assign(n, next);
+    stamp(`node ${opt.node}`, { op: n.op, op_id: n.op_id, params: n.params }); Object.assign(n, next); if (opt['clear-params']) delete n.params;
     const out = save(); if (JSON_MODE) return out; console.log(`✓ ${opt.node} 已改清晰（${out.status === 'clear' ? '用例清晰了' : out.note}）`); return;
   }
   if (opt.expect) {
@@ -5350,6 +6539,9 @@ function cmdClarify({ pos, opt }) {
       // 操作的人看步骤按模板核对（不填参数）：{param.x} 填进来的是数据（策略名、单元名），不是界面上的字
       if (n.op_id) lines.push({ at: id, ls: expandHuman(ops, n.op_id, new Set(), plat) }); else lines.push({ at: id, ls: [n.op] });
       (n.expect || []).forEach(e => { const b = e.observe?.by ? Object.values(e.observe.by)[0] : e.observe;
+        // 读的是文件 / 工具输出（不在界面上验，或观测配方不是界面通道）：「」里是文件里的字段名、取值，不是界面上的字，不去被测代码里找
+        // （12-01 实测：「怎么看」引用计数文件里方法名那一行，被判「照页面上实际的字写」，和「行名写在「」里」两头卡住）
+        if ((e.via || 'ui') !== 'ui' || nonUiRead(e, plat, ops)) return;
         lines.push({ at: e.id, ls: expandRefs(ops, [].concat(e.see || []).length ? [].concat(e.see) : expandHuman(ops, b?.op, new Set(), plat), new Set(), plat) }); });
       w(n.children, `${id}.`); }); })(c.tree, 'n');
     // 跑完的核对：这一步截图那一刻画面上的字（screen_texts）里，找不到步骤叫人点 / 找的名字 —— 代码里有、画面上没有（要先滑动、其实在别的页）
@@ -5366,7 +6558,7 @@ function cmdClarify({ pos, opt }) {
     ...k.expects.map(x => { const v = f?.results[x.at] || {}; return { ...x, type: 'expect', facts: f ? { status: v.status || 'todo', read: v.actual || '', evidence: v.evidence || [], spec: (() => { let e = null; (function w(ns) { (ns || []).forEach(n => { (n.expect || []).forEach(y => { if (y.id === x.at) e = y; }); w(n.children); }); })(c.tree); return e?.observe ? { op: e.observe.op, params: e.observe.params } : null; })() } : null,
       fix: `acceptkit clarify ${c.case} --expect ${x.at} --see "进入「…」页" --see "看「…」这一行是不是 …"` }; })];
   const card = { kind: 'clarify', case: c.case, status: k.status, run: f?.run || null, items, ...(f ? { did_in_run: f.all.slice(-30) } : {}),
-    note: k.status === 'unclear' ? '照 facts（那次执行实际做了什么、截了什么、读到了什么）写成人话，用每项的 fix 命令写回；做不了的整条判不可执行：acceptkit clarify ' + c.case + ' --unexecutable --why "…"' : '已经清晰' };
+    note: k.status === 'unclear' ? '照 facts（那次执行实际做了什么、截了什么、读到了什么）写成人话，用每项的 fix 命令写回；做不了的整条判不可执行：acceptkit clarify ' + c.case + ' --unexecutable --why "…" --fix "<要补什么才能跑>"（之后照 unexec_due 卡片自己定补齐 / 替代 / 移出）' : '已经清晰' };
   if (JSON_MODE) return card;
   console.log(`用例 ${c.case}：${CLARITY_LABEL[k.status]}${f ? `（事实取自 ${f.run}）` : '（还没跑过，没有执行事实）'}`);
   for (const it of items) { console.log(`■ ${it.at}：${it.msg}`); if (it.facts?.did?.length) console.log(`  这一步跑过：${it.facts.did.join(' ； ')}`);
@@ -5375,17 +6567,33 @@ function cmdClarify({ pos, opt }) {
 }
 
 // ════════════ configset：配置集（一组用例跑之前被测端处在什么配置下）════════════
-const CFGSET_USAGE = '用法：acceptkit configset set <id> [--title "…"] --item 名=值 [--item …] --kind mock|env [--why "…"] [--replace]\n       acceptkit configset show [<id>] | diff <id> <id>';
+const CFGSET_USAGE = '用法：acceptkit configset set <id> [--title "…"] --item 名=值 [--item …] --kind mock|env [--why "…"] [--apply <操作>] [--cost heavy|medium|light] [--match <正则>] [--override-file <路径>] [--replace]\n       acceptkit configset show [<id>] | diff <id> <id> | rm <id>（没有用例引用才删）';
 function cmdConfigSet({ pos, opt }) {
   const sub = pos[0] || 'show', sets = loadConfigSets(ROOT);
   if (sub === 'set') {
     const id = pos[1] || die(CFGSET_USAGE);
     const kind = opt.kind ? String(opt.kind) : null;
     const items = [].concat(opt.item || []).map(String).map(x => { const i = x.indexOf('='); if (i < 1) die(`--item 要写成 名=值（写了 ${x}）`);
-      return { key: x.slice(0, i).trim(), value: x.slice(i + 1).trim(), ...(kind ? { kind } : {}), ...(opt.why ? { why: String(opt.why) } : {}), ...(opt.apply ? { apply: String(opt.apply) } : {}) }; });
+      return {
+        key: x.slice(0, i).trim(), value: x.slice(i + 1).trim(),
+        ...(kind ? { kind } : {}),
+        ...(opt.why ? { why: String(opt.why) } : {}),
+        ...(opt.apply ? { apply: String(opt.apply) } : {}),
+        ...(opt.cost ? { cost: String(opt.cost) } : {}),
+        ...(opt.match ? { match: String(opt.match) } : {}),
+        ...(opt['override-file'] ? { override_file: String(opt['override-file']) } : {}),
+      }; });
     let s; try { s = writeConfigSet(ROOT, id, { title: opt.title && String(opt.title), items, replace: !!opt.replace }); } catch (e) { die(e.message); }
     if (JSON_MODE) return { id, ...s };
     console.log(`✓ 配置集 ${id}「${s.title}」${s.items.length} 项；用例或节点写 config: ["${id}"] 引用`); return;
+  }
+  // 拆分配置集后旧的那份没人用了：没有删的命令，执行者只能留着或手改数据文件。还有用例引用的不删
+  if (sub === 'rm') {
+    const id = pos[1] || die(CFGSET_USAGE); if (!sets[id]) die(`没有配置集 ${id}`);
+    const used = [...knownCaseNames()].filter(n => { const c = tryLoadCase(n); if (!c) return false; let hit = [].concat(c.config || []).includes(id); const w = ns => (ns || []).forEach(x => { if ([].concat(x.config || []).includes(id)) hit = true; w(x.children); }); w(c.tree); return hit; });
+    if (used.length) die(`配置集 ${id} 还被 ${used.length} 条用例引用：${used.slice(0, 5).join(' ')}${used.length > 5 ? ' …' : ''}`);
+    removeConfigSet(ROOT, id); if (JSON_MODE) return { removed: id };
+    console.log(`✓ 删了配置集 ${id}`); return;
   }
   if (sub === 'diff') {
     const [a, b] = [pos[1], pos[2]].map(x => sets[x] ? { id: x, ...sets[x] } : die(`没有配置集 ${x}`));
@@ -5645,6 +6853,8 @@ function assessPack(opt) {
   const demand = opt.plan ? String(opt.plan) : null, names = assessCasesOf(opt);
   let cards = names.map(n => { const c = loadCase(n); return CR.caseCard(c, reviewCtx(c, demand)); });
   addBecauseFacts(cards);
+  // --only R1,E1：只打包这几维（改了评审单上的不验登记这类不进指纹的东西，要重审的只有那一维，不用整条重来）
+  if (opt.only) { const dims = new Set(asList(opt.only).map(x => String(x).toUpperCase())); cards = cards.map(cd => ({ ...cd, items: cd.items.filter(it => dims.has(it.dim)) })).filter(cd => cd.items.length); }
   if (opt.changed) cards = cards.map(cd => { const recs = latestReviewItems(ROOT, cd.case).filter(r => r.by === 'blind');
     return { ...cd, items: cd.items.filter(it => !recs.some(r => r.ikey === it.key && r.item_fp === it.fp)) }; }).filter(cd => cd.items.length);
   const limit = opt.limit ? Number(opt.limit) : 0; if (limit) cards = cards.slice(0, limit);
@@ -5653,7 +6863,20 @@ function assessPack(opt) {
   // 考题：owner 判过不合格的原题。项目登记的优先，内置的补满 2 道；混在第一条用例里，长得和真的动作项一样
   // （有位置编号、16 位指纹、f 开头的事实编号、触发来源事实、A1–A5 五项），盲审认不出哪道是考题；A1 评高了整批拒收
   const proj = listCanaries(ROOT).map(x => ({ dim: x.dim, text: x.item, max: x.max_score, source: x.source })).filter(x => x.dim === 'A1');
-  const pick = [...proj, ...CR.BUILTIN_CANARIES].slice(0, 2), first = cards[0];
+  // 考题插进去的那条用例，整条用例级的项（C1/C2/R1，at=case）不能同包：盲审把考题当成这条用例的节点，
+  // 会因「树上挂着不相干的游离步骤」把整条用例的结构判低（实测 sa-account-control C1 被考题拉到 1）。挑一条这次不评用例级项的；都要评才退回第一条
+  const pick = [...proj, ...CR.BUILTIN_CANARIES].slice(0, 2);
+  let first = cards.find(cd => !cd.items.some(it => it.at === 'case'));
+  // 每条用例都要评用例级项（按用例单独打包时总是这样）：考题放进一条陪衬用例 —— 项目里另一条不在这次包里的用例，只带考题、不评它别的项。
+  // 以前退回第一条用例，考题被当成它的节点，C1「结构」被拉低、plan check 还让人去删一个用例里根本没有的节点（实测三轮都这样）
+  if (!first) {
+    const inPack = new Set(cards.map(cd => cd.case)), others = [...knownCaseNames()].filter(n => !inPack.has(n)).sort();
+    const decoyName = others.length ? others[parseInt(createHash('sha256').update(id).digest('hex').slice(0, 6), 16) % others.length] : null;
+    const dc = decoyName && tryLoadCase(decoyName);
+    if (dc) { first = { case: dc.case, title: dc.title || '', platform: CR.reviewPlatform(dc) || cards[0].platform, rubric: cards[0].rubric, facts: [], signals: [], items: [] };
+      cards.splice(parseInt(createHash('sha256').update(id + 'd').digest('hex').slice(0, 4), 16) % (cards.length + 1), 0, first); }
+    else first = cards[0];
+  }
   const top = (loadCase(first.case).tree || []).length;
   let fno = first.facts.reduce((m, f) => Math.max(m, Number(String(f.id).slice(1)) || 0), 0);
   const canaries = pick.map((x, i) => { const h = createHash('sha256').update(id + i).digest('hex'), at = 's' + h.slice(0, 4), pos = `n${top + 1 + i}`;
@@ -5664,20 +6887,24 @@ function assessPack(opt) {
   for (const cn of canaries) { first.facts.push(...cn.facts); const k = Math.floor(parseInt(createHash('sha256').update(cn.items[0].fp).digest('hex').slice(0, 6), 16) % (first.items.length + 1)); first.items.splice(k, 0, ...cn.items); }
   const canaryKeys = canaries.flatMap(cn => cn.items.map(it => ({ key: it.key, max: it.dim === 'A1' ? cn.max : 3 })));
   const canarySet = new Set(canaryKeys.map(x => x.key));
-  saveReviewCard(ROOT, { id, demand, cases: cards.map(c => c.case), items: Object.fromEntries(cards.flatMap(cd => cd.items.filter(it => !canarySet.has(it.key)).map(it => [it.key, it.fp]))), canaries: canaryKeys });
+  saveReviewCard(ROOT, { id, demand, cases: cards.filter(c => c.items.some(it => !canarySet.has(it.key))).map(c => c.case), items: Object.fromEntries(cards.flatMap(cd => cd.items.filter(it => !canarySet.has(it.key)).map(it => [it.key, it.fp]))), canaries: canaryKeys });
+  // 盲审只看包：fix 命令的写法也放进包里（以前只有一种写法，别的参数三个盲审都在猜）
   const pack = { kind: 'review_pack', card: id, rubric: CR.rubricForCard(), how: [
     '你是盲审：只看这份包，不看别的上下文。逐项（items）打 0–3 分，写成 jsonl，一行一项：',
     '{ "card": "<包号>", "key": "<项 key>", "fp": "<项 fp>", "score": 0-3, "extract": <按 rubric[dim].restate 复述，值要是原文里的字>, "rulings": [{ "signal": "g…", "ruling": "accept|dismiss", "why": "…", "evidence": ["f…"] }], "reason": "…", "evidence": ["f…"], "fix": "<不到 3 分：一条 acceptkit clarify / ops set / configset set 命令>" }',
     '分数不能高过 cap（上限由 cap_facts 里的事实定）；每个 signals 里的信号都要回答；evidence 只能引用本项范围内的事实。',
+    'fix 的写法（盲审只看这份包，照这里写，不要猜参数）：\n' + CLARIFY_USAGE.replace(/^用法：/, '') + '       acceptkit ops set <操作> --human "1. …" --human "2. …" [--input real|mock-global|injected --why …]\n       acceptkit configset set <配置集> --item 名=值 --kind mock|env --why "…"',
     `提交：acceptkit assess --apply <文件.jsonl> --by blind --json`], cases: cards };
   if (JSON_MODE) return pack;
   console.log(JSON.stringify(pack, null, 1));
 }
+// fix 命令里认的参数：内核白名单 + 命令清单里各命令声明的参数
+const FIX_FLAGS = new Set([...KNOWN_FLAGS, ...PROTO_COMMANDS.flatMap(d => Object.keys(d.input_schema?.properties || {}))]);
 function assessApply(opt) {
   const src = String(opt.apply), by = String(opt.by || 'self') === 'blind' ? 'blind' : 'self';
   const text = src === '-' || src === 'true' ? readFileSync(0, 'utf8') : readFileSync(src, 'utf8');
   const lines = text.split('\n').map(s => s.trim()).filter(Boolean).map((s, i) => { try { return { n: i + 1, ...JSON.parse(s) }; } catch { return { n: i + 1, bad: true }; } });
-  const results = [], ok = new Map(), cards = new Map(), live = new Map();
+  const results = [], ok = new Map(), cards = new Map(), live = new Map(), fixDropped = new Map();
   const cardOf = id => typeof id !== 'string' ? null : cards.has(id) ? cards.get(id) : cards.set(id, getReviewCard(ROOT, id)).get(id);
   const caseOfKey = k => (String(k).match(/^case:([^|]+)\|/) || [])[1];
   const liveOf = (name, demand) => { if (!live.has(name)) { const c = loadCase(name), ctx = reviewCtx(c, demand); const card = CR.caseCard(c, ctx); addBecauseFacts([card]); live.set(name, { c, ctx, card }); } return live.get(name); };
@@ -5697,6 +6924,10 @@ function assessApply(opt) {
     if (cd.items[l.key] == null) { refuse('评审包里没有这一项'); continue; }
     if (cd.items[l.key] !== l.fp) { refuse('fp 和这张包里的不一样：照包里给的 fp 原样带回；包过期了就先重新打包（assess --pack）'); continue; }
     const name = caseOfKey(l.key), L = liveOf(name, cd.demand);
+    // fix 是给人照抄的命令：参数名要真实存在，编出来的（--check-add、--remove）照抄就报错
+    { const bad = [...String(l.fix || '').matchAll(/(?:^|\s)--([a-z][a-z-]*)/g)].map(m => m[1]).filter(f => /acceptkit\s/.test(String(l.fix)) && !FIX_FLAGS.has(f));
+      // 分数是判断、fix 是建议：只有 fix 编了不存在的参数时，分数照收、fix 丢掉（照抄会报错），说出来。以前整行拒收，这一项就得重新盲审一轮（实测一批 21 行）
+      if (bad.length) { fixDropped.set(l.key, [...new Set(bad)].map(f => '--' + f).join(' ')); l.fix = `acceptkit clarify ${caseOfKey(l.key)} --json`; } }
     const why = CR.checkLine(l, L.card, L.c, L.ctx);
     if (why) { refuse(why); continue; }
     const it = L.card.items.find(x => x.key === l.key);
@@ -5709,7 +6940,7 @@ function assessApply(opt) {
       const a1 = rows.find(x => x.dim === 'A1' && x.at === ref)?.score ?? recs.find(x => x.ikey === `case:${name}|A1|${ref}` && x.by === 'blind')?.score;
       if (a1 == null || a1 < 2) { rows.splice(rows.indexOf(r), 1); results.push({ line: r.line, key: r.key, refused: a1 == null ? `结果由 ${st} 产生，那一步的「能照着做」还没评：同一批里一起交那一步的 A1` : `结果由 ${st} 产生，可那一步「能照着做」只有 ${a1} 分：E1 不能 ≥ 2` }); } } }
   for (const [name, rows] of ok) if (rows.length) { saveReviewItems(ROOT, { caseName: name, by, demand: null, card: rows[0] && lines.find(l => l.n === rows[0].line)?.card, rows });
-    for (const r of rows) results.push({ line: r.line, key: r.key, ok: true }); }
+    for (const r of rows) results.push({ line: r.line, key: r.key, ok: true, ...(fixDropped.has(r.key) ? { note: `fix 用了不存在的参数 ${fixDropped.get(r.key)}，已丢弃；照 reason 自己写修法` } : {}) }); }
   results.sort((a, b) => a.line - b.line);
   const out = { kind: 'review_apply', by, accepted: results.filter(r => r.ok).length, refused: results.filter(r => r.refused).length, results,
     note: by === 'blind' ? '' : '自评只算草稿，门槛只认 --by blind（新上下文的子 agent 照评审包评）' };
@@ -5846,8 +7077,11 @@ function reviewGate(name, { mode = 'run', demand = null } = {}) {
   if (st.status === 'pass') return walkMsg;
   // 项目接入评审门槛（doctor --fix 打开）之前只提示：和质量基线同一个接入点；接入后每条用例都拦，不按用例新旧豁免
   if (!getMeta(ROOT, 'review_gate_since')) { console.error(`⚠️ 用例 ${name} ${CR.STATUS_LABEL[st.status]}（项目还没接入评审门槛，只提示：acceptkit doctor --fix）`); return null; }
-  const bad = st.items.filter(i => !['ok', 'warn'].includes(i.state)).sort((a, b) => (a.score ?? -1) - (b.score ?? -1)).slice(0, 6);
+  // 没评的项按节点汇总成一行：逐项列会被前 6 条占满，只看得到第一个节点（实测 5 个节点没评只报了 n5）
+  const miss = st.items.filter(i => i.state === 'missing'), missAt = [...new Set(miss.map(i => i.pos || i.at))];
+  const bad = st.items.filter(i => !['ok', 'warn', 'missing'].includes(i.state)).sort((a, b) => (a.score ?? -1) - (b.score ?? -1)).slice(0, 6);
   return `用例 ${name} ${CR.STATUS_LABEL[st.status]}，不能${mode === 'plan' ? '批准' : '开跑'}：\n`
+    + (miss.length ? `   · 没评 ${miss.length} 项，在 ${missAt.length} 处：${missAt.join('、')}\n` : '')
     + bad.map(i => `   · ${i.pos || i.at} ${CR.DIM_LABEL[i.dim]}：${{ missing: '没评', stale: '用例改过、要重评', draft: '只有自评', low: `${i.score} 分`, ran: '跑过了还是 2 分，要补到 3' }[i.state]}${i.reason ? ` —— ${String(i.reason).slice(0, 80)}` : ''}${i.fix ? `\n       改：${i.fix}` : ''}`).join('\n')
     + `\n   评审：acceptkit assess --pack --case ${name} --json → 新上下文的子 agent 盲审 → acceptkit assess --apply <文件> --by blind`
     + (walkMsg ? `\n${walkMsg}` : '');
@@ -5868,7 +7102,7 @@ function planAssessGate(plan, by) {
   return { res, refuse: refuse2 || null };
 }
 
-const coreTable = { assess: cmdAssess, suggest: cmdSuggest, next: cmdNext, context: cmdContext, consult: cmdConsult, configset: cmdConfigSet, ask: cmdAsk, clarify: cmdClarify, read: cmdRead, round: cmdRound, plan: cmdPlan, blockers: cmdBlockers, shot: cmdShot, device: cmdDevice, dup: dupCheck, demands: cmdDemands, cases: cmdCases, new: cmdNew, validate: cmdValidate, tidy: cmdTidy, replay: cmdReplay, timing: cmdTiming, tune: cmdTune, coverage: cmdCoverage, run: cmdRun, regress: cmdRegress, record: cmdRecord, report: cmdReport, bug: cmdBug, history: cmdHistory, steps: cmdSteps, gate: cmdGate, probe: cmdProbe, review: cmdReview, reviewq: cmdReviewQ, observe: cmdObserve, platform: cmdPlatform, apparatus: cmdApparatus, refile: cmdRefile, smoke: cmdSmoke, adb: cmdAdb };
+const coreTable = { scope: cmdScope, assess: cmdAssess, suggest: cmdSuggest, next: cmdNext, batch: cmdBatch, wait: cmdWait, pre: cmdPre, context: cmdContext, consult: cmdConsult, configset: cmdConfigSet, ask: cmdAsk, clarify: cmdClarify, read: cmdRead, round: cmdRound, plan: cmdPlan, blockers: cmdBlockers, shot: cmdShot, device: cmdDevice, dup: dupCheck, demands: cmdDemands, demand: cmdDemand, cases: cmdCases, new: cmdNew, validate: cmdValidate, tidy: cmdTidy, replay: cmdReplay, timing: cmdTiming, tune: cmdTune, coverage: cmdCoverage, run: cmdRun, regress: cmdRegress, record: cmdRecord, report: cmdReport, bug: cmdBug, history: cmdHistory, steps: cmdSteps, gate: cmdGate, probe: cmdProbe, review: cmdReview, reviewq: cmdReviewQ, observe: cmdObserve, platform: cmdPlatform, apparatus: cmdApparatus, refile: cmdRefile, smoke: cmdSmoke, adb: cmdAdb };
 // 领域命令（项目 pack.commands）：签名 (args, HELPERS)。不允许覆盖内核命令。
 const packCommands = Object.fromEntries(Object.entries(PACK.commands || {}).filter(([k]) => !coreTable[k]).map(([k, fn]) => [k, (a) => fn(a, HELPERS)]));
 const table = { ...coreTable, ...packCommands };
@@ -5895,6 +7129,7 @@ if (!table[cmd]) {
   coverage <case>                         分类树(CTM)覆盖
   run <case> [--demand <D>] [--run id] [--build 组件@版本]   建运行（自动 run_seq + prev_run 挂链）
   regress <demand> [--session id]         回归轮：评审单点名的全部用例各建一轮
+  scope <demand> --range <base>..<head> [--repo 名=路径] | --patch f   写用例前的研究：要覆盖的代码清单 + 调用关系；用例写 covers，plan check 对账
   round <new|show|repos|migrate> <demand> 需求执行轮：代码变了先开新轮（new --assess "…"）评估影响面
   steps <case>                            列出操作节点编号（过程证据挂这里）
   record <run> --step <nodeId> --evidence shots/x.png      过程证据（每走一步就记）

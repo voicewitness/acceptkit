@@ -7,6 +7,7 @@
 // 并且这四件事要用人话写；代码标识、断言原文、文件路径只放 detail（技术细节，折叠显示）。
 
 /** 这条 finding 到底是什么性质 —— 决定了 owner 该用什么心态看它 */
+import { jargonHits } from './jargon.mjs';
 export const FINDING_KINDS = {
   product_bug: '产品缺陷（代码没按设计工作）',
   design_gap: '设计缺陷（按设计工作，但设计本身有问题 / 没考虑到）',
@@ -14,6 +15,20 @@ export const FINDING_KINDS = {
   test_defect: '用例或工具的问题（产品没问题，是测的方法错了）',
   env: '环境问题（设备 / 账号 / 网络 / 数据，不是产品也不是用例）',
 };
+
+/** 要 owner 拍板的只有这三类：产品缺陷（挡不挡发版）、设计缺陷、需求没写清。
+ *  用例 / 工具的问题、环境问题是执行者自己的活：修掉、收口（plan settle），不进 owner 的「等你」——
+ *  以前每条 finding 都排给 owner，他问「所有的 finding 都要我看吗」。没写性质的先按要 owner 定算（写清楚才分得出来）。 */
+export const OWNER_KINDS = new Set(['product_bug', 'design_gap', 'spec_unclear']);
+/** 用例 / 环境类的 finding，只有某个选项落在这五类里才要 owner 定：执行者用 --owner-reason 标明是哪一类 */
+export const OWNER_REASONS = {
+  risk: '接受风险（少测、降低证明标准、先不修）',
+  scope: '改验收范围（加 / 减用例、移出本轮）',
+  schedule: '动别人的排期（要别的团队配合、等别人）',
+  decided: '改已经定过的决定',
+  quote: '删改 owner 的原话',
+};
+export const isOwnerFinding = f => !f.kind || OWNER_KINDS.has(f.kind) || !!OWNER_REASONS[f.owner_reason];
 
 // 人话区不该出现的东西：这些是给机器或写代码的人看的，owner 看到就卡住。
 // 只查明显的几类，不追求完备 —— 漏掉的靠 owner 在页面上「看不懂，退回」兜底。
@@ -27,7 +42,9 @@ const JARGON = [
   [/\b(tree|raw|leaf|unit)\[/, '配置字段下标'],
   [/[有没无长带证]牙|牙齿/, '「有牙 / 没牙」这种黑话（直接说：功能坏了这条会不会失败）'],
 ];
-const PLAIN_FIELDS = { what: '一句话', impact: '影响范围', options: '选项', recommend: '推荐' };
+const PLAIN_FIELDS = { what: '一句话', impact: '影响范围', why: '为什么', options: '选项', recommend: '推荐', decide: '要你定什么' };
+// 内核和项目登记的行话（core/jargon.mjs）：和用例正文同一份清单
+const jargonLine = v => { const h = jargonHits(v); return h.length ? `「${h[0].term}」这种说法 —— ${h[0].say}` : null; };
 
 const optionText = o => typeof o === 'string' ? o : `${o.label || ''} ${o.effect || ''}`;
 
@@ -46,7 +63,9 @@ export function findingProblems(f) {
   if (String(f.what || '').length > 80) out.push(`「一句话」太长（${String(f.what).length} 字 > 80）：细节挪到 --detail`);
   for (const [k, label] of Object.entries(PLAIN_FIELDS)) {
     const v = k === 'options' ? opts.map(optionText).join('\n') : String(f[k] || '');
-    for (const [re, what] of JARGON) if (re.test(v)) { out.push(`「${label}」里有${what}：「${v.match(re)[0]}」—— 换成人话，原文放 --detail`); break; }
+    let hit = false;
+    for (const [re, what] of JARGON) if (re.test(v)) { out.push(`「${label}」里有${what}：「${v.match(re)[0]}」—— 换成人话，原文放 --detail`); hit = true; break; }
+    const j = !hit && jargonLine(v); if (j) out.push(`「${label}」里有${j}`);
   }
   return out;
 }
@@ -78,6 +97,8 @@ export function blockerAskProblems(b) {
   else if (opts.some(o => !String(o.effect || '').trim())) out.push('每个选项都要写后果：--option "做法 => 后果"');
   if (!String(a.recommend || '').trim()) out.push('缺「执行者推荐」：--recommend "选哪个、为什么"');
   const plain = [q, ...opts.map(optionText), a.recommend || ''].join('\n');
-  for (const [re, what] of JARGON) if (re.test(plain)) { out.push(`问题 / 选项 / 推荐里有${what}：「${plain.match(re)[0]}」—— 换成人话，技术细节放 --unlock`); break; }
+  let hit = false;
+  for (const [re, what] of JARGON) if (re.test(plain)) { out.push(`问题 / 选项 / 推荐里有${what}：「${plain.match(re)[0]}」—— 换成人话，技术细节放 --unlock`); hit = true; break; }
+  const j = !hit && jargonLine([plain, a.why || ''].join('\n')); if (j) out.push(`问题 / 为什么问你 / 选项 / 推荐里有${j}`);
   return out;
 }

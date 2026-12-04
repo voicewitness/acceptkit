@@ -13,11 +13,79 @@ import { join, dirname } from 'node:path';
 export const planPath   = (SKILL, d) => join(SKILL, 'state', 'plans', `${d}.json`);
 export const blockerPath = (SKILL, d) => join(SKILL, 'state', 'blockers', `${d}.jsonl`);
 
+/** 结构化「未覆盖 / 稳定性边界」的 4 种封闭处置去向 */
+export const UNCOVERED_DISPOSITIONS = {
+  other_proof: '他处兜底',
+  finding: '挂待拍板',
+  capability_gap: '能力缺口',
+  accepted_risk: '已签放行',
+};
+
+const EMPTY_UNC = /^(无|没有|none|n\/a)$/i;
+
+/** 改动面的未覆盖项 → 统一数组（兼容旧纯文本 s.uncovered，不强改历史评审单） */
+export function normalizeUncovered(s) {
+  if (Array.isArray(s?.uncovered_items) && s.uncovered_items.length) {
+    return s.uncovered_items.map((u, i) => ({
+      id: u.id || `U${i + 1}`,
+      what: String(u.what || '').trim(),
+      disposition: String(u.disposition || '').trim(),
+      ref: u.ref ? String(u.ref).trim() : null,
+      impact: String(u.impact || '').trim(),
+      by: u.by ? String(u.by).trim() : null,
+      quote: u.quote ? String(u.quote).trim() : null,
+      at: u.at || null,
+      legacy: false,
+    }));
+  }
+  const raw = String(s?.uncovered || '').trim();
+  if (!raw || EMPTY_UNC.test(raw)) return [];
+  return [{ id: null, what: raw, disposition: 'legacy', ref: null, impact: '', by: null, quote: null, at: null, legacy: true }];
+}
+
+/** 供盲审 / 文本报告读取的未覆盖摘要文本 */
+export function uncoveredText(s) {
+  if (Array.isArray(s?.uncovered_items) && s.uncovered_items.length) {
+    return s.uncovered_items.map(u => `${String(u.what || '').trim()}${u.ref ? `（${UNCOVERED_DISPOSITIONS[u.disposition] || u.disposition}：${u.ref}）` : ''}`).filter(Boolean).join('；');
+  }
+  return String(s?.uncovered || '').trim();
+}
+
+/** 结合 finding 拍板状态，汇总整张评审单的稳定性边界：已兜底/已闭环 vs 未收口盲区 vs 待结构化旧文本 */
+export function uncoveredState(plan) {
+  const fMap = new Map((plan?.findings || []).map(f => [f.id, f]));
+  const all = [], open = [], closed = [], legacy = [];
+  const counts = { other_proof: 0, finding_open: 0, finding_closed: 0, capability_gap: 0, accepted_risk: 0, legacy: 0 };
+  for (const s of plan?.surfaces || []) {
+    for (const u of normalizeUncovered(s)) {
+      const f = u.disposition === 'finding' && u.ref ? fMap.get(u.ref) : null;
+      const isClosed = u.disposition === 'other_proof' ? !!u.ref
+        : u.disposition === 'accepted_risk' ? !!(u.by && u.quote)
+        : u.disposition === 'finding' ? !!(f && (f.decided_by || f.settled))
+        : false;
+      const entry = { ...u, surface: s.id, surfaceChange: s.change || '', closed: isClosed, finding: f || null };
+      all.push(entry);
+      if (u.legacy) { legacy.push(entry); counts.legacy++; }
+      else if (isClosed) {
+        closed.push(entry);
+        if (u.disposition === 'other_proof') counts.other_proof++;
+        else if (u.disposition === 'accepted_risk') counts.accepted_risk++;
+        else if (u.disposition === 'finding') counts.finding_closed++;
+      } else {
+        open.push(entry);
+        if (u.disposition === 'finding') counts.finding_open++;
+        else if (u.disposition === 'capability_gap') counts.capability_gap++;
+      }
+    }
+  }
+  return { all, open, closed, legacy, counts };
+}
+
 /** 一条用例挂在哪些改动面上：所有引用它的评审单一起算（评审「验到需求」的指纹按它算，谁来问都得同一个答案） */
 export function surfacesOfCase(SKILL, name) {
   const dir = join(SKILL, 'state', 'plans'); let fs = []; try { fs = readdirSync(dir).filter(f => f.endsWith('.json')).sort(); } catch { return []; }
   return fs.flatMap(f => { const D = f.replace(/\.json$/, ''); let p; try { p = JSON.parse(readFileSync(join(dir, f), 'utf8')); } catch { return []; }
-    return (p.surfaces || []).filter(s => [...(s.reuse || []), ...(s.new || [])].includes(name)).map(s => ({ id: `${D}:${s.id || s.title || ''}`, change: s.change || s.title || '' })); });
+    return (p.surfaces || []).filter(s => [...(s.reuse || []), ...(s.new || [])].includes(name)).map(s => ({ id: `${D}:${s.id || s.title || ''}`, change: s.change || s.title || '', uncovered: uncoveredText(s) })); });
 }
 export function loadPlan(SKILL, demand) {
   const p = planPath(SKILL, demand);
@@ -166,6 +234,9 @@ export function classifyCaseEdit(before, after) {
   const pb = [].concat(before?.platform || before?.platforms || []), pa = new Set([].concat(after?.platform || after?.platforms || []));
   const lost = pb.filter(x => !pa.has(x)); if (lost.length) add('scope', `去掉了平台 ${lost.join('、')}`);
   if (after.unexecutable && !before.unexecutable) add('scope', `判成不可执行：${String(after.unexecutable.why || '').slice(0, 60)}`);
+  // 用例 / 步骤上的豁免（断言上的在 JUDGE_KEYS 里）：豁免一条检查 = 接受它要挡的风险，按验的范围变了列给 owner；只看说明文字会把它当成「说明改了」放过
+  { const wv = c => { const out = [].concat(c?.quality_waive || []); (function w(ns) { for (const n of ns || []) { out.push(...[].concat(n.quality_waive || [])); w(n.children); } })(c?.tree); return out.map(x => `${x.rule}`).sort(); };
+    const wb = wv(before), wa = wv(after); if (J(wb) !== J(wa)) add('scope', `用例 / 步骤上豁免的检查改了：${wb.join(' ') || '无'} → ${wa.join(' ') || '无'}`); }
   if (J(stepsOf(before)) !== J(stepsOf(after))) add('notify', '操作步骤改了');
   if (!ch.length && J(before) !== J(after)) add('notify', '说明文字改了');
   const tier = ch.reduce((t, c) => TIER_RANK[c.tier] > TIER_RANK[t] ? c.tier : t, 'same');
@@ -255,12 +326,31 @@ const EXEC_STATE_WORDS = ['待测', '未跑', '没跑', '跑不了', '未执行'
 export function checkPlan(plan, opsIndex, knownCases) {
   const errs = [], warns = [];
   if (!plan.surfaces?.length) errs.push('评审单里一条改动面都没有 —— 评审的对象就是改动面');
+  const findingIds = new Set((plan.findings || []).map(f => f.id));
   for (const s of plan.surfaces || []) {
     if (!s.change) errs.push(`${s.id}: 缺 change（这条改动面是什么）`);
     if (!s.risk) warns.push(`${s.id} 缺「坏了会怎样」—— 评审人据此判断该在哪几行多花时间`);
-    if (!s.uncovered) warns.push(`${s.id} 缺「没覆盖什么」—— 只说覆盖了什么，评审人判不出够不够`);
+    if (!s.uncovered && !(s.uncovered_items || []).length) warns.push(`${s.id} 缺「没覆盖什么」—— 只说覆盖了什么，评审人判不出够不够`);
+    // 结构化未覆盖项的硬校验：处置去向必须是封闭枚举、引用的 finding / 外部证明 / 签字原话真实存在
+    for (const u of s.uncovered_items || []) {
+      const tag = `${s.id}/${u.id || '?'}`;
+      if (!String(u.what || '').trim()) errs.push(`${tag}: 未覆盖项缺 what（具体没验什么）`);
+      if (!UNCOVERED_DISPOSITIONS[u.disposition]) errs.push(`${tag}: 未覆盖处置 disposition 只能是 ${Object.keys(UNCOVERED_DISPOSITIONS).join('|')}（当前：${u.disposition || '空'}）`);
+      if (u.disposition === 'other_proof' && !String(u.ref || '').trim()) errs.push(`${tag}: disposition=other_proof 必须填 ref（具体单测名 / 关联 MR / scope-audit 编号）`);
+      if (u.disposition === 'finding') {
+        if (!String(u.ref || '').trim()) errs.push(`${tag}: disposition=finding 必须填 ref（如 F1）`);
+        else if (!findingIds.has(String(u.ref).trim())) errs.push(`${tag}: 引用的 finding ${u.ref} 不存在`);
+      }
+      if (u.disposition === 'accepted_risk' && (!String(u.by || '').trim() || !String(u.quote || '').trim()))
+        errs.push(`${tag}: disposition=accepted_risk 必须记录签字人（by）与原话（quote）`);
+      for (const field of ['what', 'impact']) {
+        const hit = EXEC_STATE_WORDS.filter(w => String(u[field] || '').includes(w));
+        if (hit.length) errs.push(`${tag} 的「${field}」里出现执行状态字样：${hit.join(' ')}`);
+      }
+    }
     // 规则：范围由改动决定，不由执行者的能力决定。改动了就必须有用例，**没有第三个选项**。
-    if (!(s.reuse || []).length && !(s.new || []).length)
+    // 例外：该旧改动面已被 --replaces 整体迁移并标明 superseded_by 指向新改动面时，不再假报空面硬错。
+    if (!s.superseded_by && !(s.reuse || []).length && !(s.new || []).length)
       errs.push(`${s.id}「${(s.change || '').slice(0, 24)}」没有任何用例覆盖。\n`
         + `     ⛔ 改动了就要测 —— 要么引用存量（--reuse），要么新建（--new）。没有「不覆盖」这条路。\n`
         + `     测不上是**执行阻塞**（record blocked + blockers --raise），不是范围决策。`);
@@ -374,6 +464,15 @@ function withLock(p, fn) {
 function atomicWrite(p, text) {
   const tmp = `${p}.${process.pid}.tmp`;
   writeFileSync(tmp, text); renameSync(tmp, p);
+}
+// 同一需求里解锁条件一字不差的阻塞是同一件事：已经有一条答过，后来记的同条件阻塞沿用那次答复，不再问 owner。
+// 12-01 实测：owner 答了「你自己发起，自己搞定」，执行者撤回一条假通过时新记了一条同条件阻塞，又排进「待提」要再问他一遍
+export function inheritAnswers(list) {
+  const first = new Map();
+  for (const b of list) if (b.answer && !b.resolved && b.unlock && !first.has(b.unlock)) first.set(b.unlock, b);
+  return list.map(b => (!b.answer && !b.resolved && b.unlock && first.has(b.unlock)
+    ? { ...b, answer: first.get(b.unlock).answer, answered_at: first.get(b.unlock).answered_at, answer_from: first.get(b.unlock).id, reported: true }
+    : b));
 }
 export function readBlockers(SKILL, demand) {
   const p = blockerPath(SKILL, demand);

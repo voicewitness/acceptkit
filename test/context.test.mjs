@@ -47,7 +47,7 @@ const runAt = (dir, id) => join(dir, 'runs', id, 'result.json');
 
 test('context：做法、shows、danger、知识、遮蔽层、以往失败 / 故障 / 驳回、截图做法都在', () => {
   const dir = project();
-  ok(dir, 'plan', 'new', 'D1', '--title', '退出登录', '--platform', 'web');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '退出登录', '--platform', 'web');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '设置页加了退出登录', '--reuse', 'c1', '--risk', '退不出去', '--uncovered', '其他页');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   ok(dir, 'run', 'c1', '--demand', 'D1');
@@ -130,7 +130,7 @@ test('context：推测的配方标明不执行；节点不存在、缺 --node �
   const cf = join(dir, 'cases', 'c1.case.json');
   const c = JSON.parse(readFileSync(cf, 'utf8')); c.platform = 'ios';
   writeFileSync(cf, JSON.stringify(c));
-  ok(dir, 'plan', 'new', 'D1', '--title', '退出登录', '--platform', 'ios');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '退出登录', '--platform', 'ios');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '设置页加了退出登录', '--reuse', 'c1', '--risk', '退不出去', '--uncovered', '其他页');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   ok(dir, 'run', 'c1', '--demand', 'D1');

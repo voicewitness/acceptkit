@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { CONFIG_NAME } from './project.mjs';
 import { hostProblems, deviceHosts } from './hosts.mjs';
 import { LAYERS } from './claims.mjs';
+import { knowledgeItemProblem } from './research-knowledge.mjs';
 
 const ALLOW_KINDS = ['device', 'bundle', 'tenant'];
 const regexOk = v => { try { new RegExp(v); return null; } catch (e) { return `不是合法正则：${e.message}`; } };
@@ -53,6 +54,19 @@ const claimWordItem = w => !w?.word ? '缺 word（这个效果叫什么）' : !w
 const pointItem = x => !x?.layer ? '缺 layer（哪一层）' : !LAYERS[x.layer] ? `layer 只能是 ${Object.keys(LAYERS).join(' / ')}`
   : !String(x.means || '').trim() ? '缺 means（本项目里这一层指什么、在哪看）' : null;
 const jargonItem = j => !j?.match ? '缺 match（正则）' : regexOk(j.match) || (!j.say ? '缺 say（改成怎么说）' : null);
+const baselineItem = b => {
+  if (!b || typeof b !== 'object') return '要写成 { id, text, platform?, host?, key?, expect?, match?, op_id?, check?, overridden_by?, why? }';
+  if (!/^[a-z0-9][a-z0-9-_]*$/.test(String(b.id || ''))) return 'id 只能是小写字母、数字、连字符或下划线';
+  if (!String(b.text || '').trim()) return '缺 text（这条基线环境要求是什么）';
+  if (b.platform) {
+    const ps = [].concat(b.platform);
+    if (ps.some(p => !['ios', 'android', 'web', 'harmony'].includes(p))) return 'platform 只能是 ios / android / web / harmony';
+  }
+  if (b.match) { const e = regexOk(b.match); if (e) return `match ${e}`; }
+  if (b.check && (typeof b.check !== 'object' || Array.isArray(b.check))) return 'check 要写成对象 { cmd?, op?, params? }';
+  const extra = Object.keys(b).filter(k => !['id', 'text', 'platform', 'host', 'key', 'expect', 'match', 'op_id', 'check', 'overridden_by', 'why'].includes(k));
+  return extra.length ? `不认识的字段 ${extra.join(' ')}` : null;
+};
 
 /** 每个键：类型、说明，以及列表项的主键（rm 时按它找） */
 export const CONFIG_KEYS = {
@@ -66,6 +80,7 @@ export const CONFIG_KEYS = {
   'gate.urlKeys': { type: 'regex', title: '网址参数里哪些算目标' },
   'gate.numericOnly': { type: 'bool', title: '目标值只认数字（租户号）' },
   hosts: { type: 'hosts', title: '被测 App（宿主）登记：acceptkit host add / rm' },
+  useHosts: { type: 'list', title: '引用的 L1 共享宿主知识包（acceptkit host use）', item: str },
   'report.uiSteps': { type: 'enum', values: ['all'], title: 'all = 所有步骤都按界面步骤要求截图' },
   'quality.dangerOps': { type: 'regex', title: '项目特有的危险动作词（追加在通用词之后）' },
   'quality.extraKeys': { type: 'list', title: '用例里允许的项目字段', item: str },
@@ -73,7 +88,11 @@ export const CONFIG_KEYS = {
   'quality.observePoints': { type: 'list', title: '本项目每个观测层指什么、在哪看（例：report = 交给上报 SDK 的那一下；crash = 业务自己的崩溃收集口）。用例检查和盲审按这里的说法讲', item: pointItem, key: 'layer' },
   'quality.jargon': { type: 'list', title: '项目自己的行话（用例正文里不许出现）', item: jargonItem, key: 'match' },
   'apparatus.markers': { type: 'list', title: '取证手段自己的失败形状', item: markerItem, key: 'match' },
+  'env.baseline': { type: 'list', title: '项目级基线环境不变式（每次运行都会核对，除非用例生效的配置集显式覆盖同 key 或 overridden_by）', item: baselineItem, key: 'id' },
+  'env.override_files': { type: 'json', title: '按平台声明的残留覆盖文件路径（如 { "android": ["/data/local/tmp/..."] }）：每次运行自动检查不存在，除非当前配置集显式声明使用' },
+  'env.switch_cost': { type: 'json', title: '环境批次排程的切换代价权重覆盖（{ platform?, host?, destructive?, heavy?, medium?, light?, env?, mock?, pre_op?, keys?: { <key>: <weight> } }）' },
   'evidence.cardMarkers': { type: 'list', title: '项目自己的出卡工具写进图片的标记串（带这些标记的图算文字判定卡，不算截图证据）', item: str },
+  'research.knowledge': { type: 'list', title: '用例研究的关联知识（scope 研究时必须读、并记下每个删段用了哪条）：{ id, doc: <文件> | cmd: <只读查询命令，可带 {名字} 占位符>, note: <能回答什么> }。acceptkit scope know add …', item: knowledgeItemProblem, key: 'id' },
   libraries: { type: 'list', title: '挂载的用例库（常备用例 + 逐条证据）：acceptkit config add libraries --json \'{"id":…,"file":…,"title":…}\'', item: libraryItem, key: 'id' },
   'dup.objectKey': { type: 'regex', title: '查重：从用例操作和数据里认出被测对象的正则（捕获组拼起来就是对象键），不设就不按对象查重' },
   'dup.templateAsserts': { type: 'regex', title: '查重：套在每个对象上的模板断言句式（命中的不算重复）' },

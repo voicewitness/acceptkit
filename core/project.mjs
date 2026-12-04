@@ -16,7 +16,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const CONFIG_NAME = 'acceptkit.project.json';
+export const HOST_CONFIG_NAME = 'host.json';
 export const USER_CONFIG = join(homedir(), '.config', 'acceptkit', 'config.json');
+export const USER_DIR = dirname(USER_CONFIG);
 
 export function takeProjectFlag(argv = process.argv) {
   const i = argv.indexOf('--project');
@@ -67,15 +69,103 @@ export const DEFAULT_CONFIG = {
   name: '',
   gate: { label: '目标闸', allow: [], targetKeys: '^(sim|udid|device|device_id|bundle|bundle_id|bundleId|app_id|package)$' },
   hosts: {},
+  useHosts: [],
   newCase: null,
 };
+
+const readJsonSafe = f => { if (!existsSync(f)) return null; try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return null; } };
+const expandHome = p => String(p).replace(/^~(?=\/|$)/, homedir());
+
+/**
+ * 解析项目引用的 L1 宿主知识包目录（acceptkit.project.json 的 useHosts）。
+ * 支持写宿主名（如 "demo-app"，依次查 <data>/hosts/<id>、同级 hosts/<id>、~/.config/acceptkit/hosts/<id>）
+ * 或显式路径（相对项目目录 / 绝对路径 / ~/…）。
+ * → [{ id, root }]（仅返回存在的目录，去重）
+ */
+export function hostPackRoots(root, rawConfig = null) {
+  if (!root) return [];
+  const raw = rawConfig || readJsonSafe(join(root, CONFIG_NAME)) || {};
+  const list = [].concat(raw.useHosts || []).map(x => String(x || '').trim()).filter(Boolean);
+  if (!list.length) return [];
+  const out = [], seen = new Set();
+  for (const spec of list) {
+    let found = null, id = spec;
+    if (/^(\.|\/|~)/.test(spec)) {
+      const abs = resolve(root, expandHome(spec));
+      if (existsSync(abs)) { found = abs; id = readJsonSafe(join(abs, HOST_CONFIG_NAME))?.id || spec.replace(/\/+$/, '').split('/').pop(); }
+    } else {
+      const cands = [
+        resolve(root, '..', '..', 'hosts', spec),
+        resolve(root, '..', 'hosts', spec),
+        join(USER_DIR, 'hosts', spec),
+      ];
+      found = cands.find(d => existsSync(d)) || null;
+    }
+    if (found && !seen.has(found)) { seen.add(found); out.push({ id, root: found }); }
+  }
+  return out;
+}
+
+/**
+ * 供 promote 写入时解析目标宿主知识包目录（不存在时返回默认落盘路径以便自动创建）。
+ * target 形如 "host:<宿主名>" 或显式路径。
+ */
+export function resolveHostPackTarget(root, target) {
+  const s = String(target || '').trim();
+  if (!s) throw new Error('缺目标：--to host:<宿主名> 或目录路径');
+  if (s.startsWith('host:')) {
+    const id = s.slice(5).trim();
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) throw new Error(`宿主包名只能是小写字母、数字和连字符：${id}`);
+    const existing = hostPackRoots(root).find(h => h.id === id);
+    if (existing) return existing;
+    // 若项目位于 <data>/projects/<proj> 结构下，默认建在同级 <data>/hosts/<id>；否则建在 ~/.config/acceptkit/hosts/<id>
+    const parentName = dirname(resolve(root)).split('/').pop();
+    const defRoot = parentName === 'projects' ? resolve(root, '..', '..', 'hosts', id) : join(USER_DIR, 'hosts', id);
+    return { id, root: defRoot };
+  }
+  const abs = resolve(root, expandHome(s));
+  const id = readJsonSafe(join(abs, HOST_CONFIG_NAME))?.id || abs.replace(/\/+$/, '').split('/').pop();
+  return { id, root: abs };
+}
+
+/** 读取某个 L1 宿主知识包的 host.json */
+export function readHostPackConfig(hostRoot) {
+  return readJsonSafe(join(hostRoot, HOST_CONFIG_NAME)) || {};
+}
 
 export function readConfig(root) {
   const f = join(root, CONFIG_NAME);
   if (!existsSync(f)) return { ...DEFAULT_CONFIG, _missing: true };
   let raw;
   try { raw = JSON.parse(readFileSync(f, 'utf8')); } catch (e) { throw new Error(`${f} 不是合法 JSON：${e.message}`); }
-  return { ...DEFAULT_CONFIG, ...raw, gate: { ...DEFAULT_CONFIG.gate, ...(raw.gate || {}) }, hosts: { ...(raw.hosts || {}) } };
+  const packs = hostPackRoots(root, raw);
+  // 合并顺序：L1 宿主知识包（按 useHosts 声明顺序）→ L2 项目自身配置覆盖
+  const mergedHosts = {};
+  const mergedReasons = new Map();
+  const mergedMarkers = new Map();
+  for (const hp of packs) {
+    const hc = readHostPackConfig(hp.root);
+    for (const [hid, hdef] of Object.entries(hc.hosts || {})) mergedHosts[hid] = { ...(mergedHosts[hid] || {}), ...hdef };
+    for (const r of hc.gate?.reasons || []) if (r?.id) mergedReasons.set(r.id, { ...r, _from: `host:${hp.id}` });
+    for (const m of hc.apparatus?.markers || []) if (m?.match) mergedMarkers.set(m.match, m);
+  }
+  for (const [hid, hdef] of Object.entries(raw.hosts || {})) mergedHosts[hid] = { ...(mergedHosts[hid] || {}), ...hdef };
+  for (const r of raw.gate?.reasons || []) if (r?.id) mergedReasons.set(r.id, r);
+  for (const m of raw.apparatus?.markers || []) if (m?.match) mergedMarkers.set(m.match, m);
+
+  const gate = { ...DEFAULT_CONFIG.gate, ...(raw.gate || {}) };
+  if (mergedReasons.size) gate.reasons = [...mergedReasons.values()];
+  const apparatus = raw.apparatus || mergedMarkers.size
+    ? { ...(raw.apparatus || {}), ...(mergedMarkers.size ? { markers: [...mergedMarkers.values()] } : {}) }
+    : undefined;
+  return {
+    ...DEFAULT_CONFIG,
+    ...raw,
+    gate,
+    hosts: mergedHosts,
+    ...(apparatus ? { apparatus } : {}),
+    _hostPacks: packs,
+  };
 }
 
 // pack.mjs 导出的钩子。约定见 docs/architecture.md「扩展模型」。缺哪个钩子，内核走通用路径或显式报缺。

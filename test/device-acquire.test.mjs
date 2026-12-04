@@ -41,7 +41,7 @@ function project() {
   writeFileSync(join(dir, 'cases', 'c1.case.json'), JSON.stringify({ case: 'c1', title: '首页问候语', platform: 'ios', input: 'real',
     device_need: { ram_mb: '>=8192' }, classifications: { carrier: ['app_ui'] },
     tree: [{ op: '打开「首页」', tags: { carrier: 'app_ui' }, expect: [{ id: 'E1', assert: '首页顶部显示「你好」' }] }] }));
-  ok(dir, 'plan', 'new', 'D1', '--title', '首页问候', '--platform', 'ios');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'ios');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   ok(dir, 'run', 'c1', '--demand', 'D1');
@@ -231,7 +231,7 @@ test('用例写 both、run 还没定平台：按需求的平台选机，Android 
   writeFileSync(join(dir, 'cases', 'c2.case.json'), JSON.stringify({ case: 'c2', title: '两端都有的上报', platform: 'both',
     classifications: { carrier: ['app_ui'] },
     tree: [{ op: '冷启动', tags: { carrier: 'app_ui' }, expect: [{ id: 'E1', assert: '上报页能看到装配耗时' }] }] }));
-  ok(dir, 'plan', 'new', 'D2', '--title', 'Android 链路', '--platform', 'android');
+  ok(dir, 'plan', 'new', 'D2', '--no-code', '--why', '夹具：没有代码改动', '--title', 'Android 链路', '--platform', 'android');
   ok(dir, 'plan', 'add-case', 'D2', '--surface', 'S1', '--change', '装配上报', '--reuse', 'c2', '--risk', '看不到耗时', '--uncovered', '无');
   ok(dir, 'plan', 'approve', 'D2', '--by', 'owner', '--quote', '可以');
   ok(dir, 'run', 'c2', '--demand', 'D2');

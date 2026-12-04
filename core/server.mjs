@@ -11,12 +11,14 @@
 // 默认只监听 127.0.0.1：看板里是被测系统的内部数据，不对局域网开放；要开放得显式 --host。
 // 看板按需生成并缓存：项目数据（用例、运行、评审单、操作库、配置）有变化才重新读数据；面板点到才渲染。
 import { createServer } from 'node:http';
-import { spawn, fork } from 'node:child_process';
+import { spawn, fork, execFile } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, createReadStream, openSync, readSync, closeSync, appendFileSync, realpathSync } from 'node:fs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { join, resolve, sep, extname, basename } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { readConfig, loadPack, REPO_ROOT, ownerIdentity } from './project.mjs';
+import { wakeDemand } from './wake.mjs';
+import { scheduleAutoOptimize } from './optimize.mjs';
 
 const IMG = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -37,8 +39,8 @@ export function projectIds(roots) {
 function fingerprint(root, script) {
   let n = 0, t = 0;
   const add = f => { try { const s = statSync(f); n++; t = Math.max(t, s.mtimeMs); } catch { /* 不存在 */ } };
-  for (const f of ['acceptkit.project.json', 'ops/registry.json', 'cases', 'runs', script]) add(join(root, f));
-  for (const d of ['cases', 'state', 'state/plans', 'state/rounds', 'state/review']) {
+  for (const f of ['acceptkit.project.json', 'ops/registry.json', '.acceptkit/optimize/state.json', 'cases', 'runs', script]) add(join(root, f));
+  for (const d of ['cases', 'state', 'state/plans', 'state/rounds', 'state/review', 'state/blockers', 'state/questions', 'state/findings']) {
     const p = join(root, d);
     if (existsSync(p)) for (const f of readdirSync(p)) add(join(p, f));
   }
@@ -114,6 +116,7 @@ export async function startServer({ roots, port = 9470, host = '127.0.0.1' }) {
   const projects = projectIds([...new Set(roots.map(r => resolve(r)))]);
   const cache = new Map();     // id → { fp, html, gz, at, panel(k), child?, dead?, stale?, used }
   const building = new Map();  // id → { fp, pending }
+  const lastOptFp = new Map(); // id → 上次触发 scheduleAutoOptimize 时的项目指纹（未变化时不重复扫）
   const withGen = (raw, at) => {   // 页面记下自己是哪一版生成的，定时对 /version 问「变了没」—— 开着的旧页面要能知道自己旧了
     const meta = `<meta name="ak-gen" content="${at}">`, h = raw.toString('utf8');
     return Buffer.from(/<head>/i.test(h) ? h.replace(/<head>/i, m => m + meta) : meta + h);   // 看板脚本出的是片段，没有 <head>
@@ -155,11 +158,30 @@ export async function startServer({ roots, port = 9470, host = '127.0.0.1' }) {
   const IDLE_MS = 30 * 60e3;
   setInterval(() => { for (const [id, e] of cache) if (e.child && Date.now() - e.used > IDLE_MS) { e.child.kill(); cache.delete(id); } }, 60e3).unref();
 
+  // 设备表要跑 simctl / adb（0.3–3s，同步的）：放子进程里跑，同一项目同时只跑一份、结果用 5 秒。
+  // 以前在本进程里同步跑，每个开着的页面每 15 秒来取一次，期间所有面板请求都排队（12-01 实测面板 15ms 的活等了 4s）
+  const devCache = new Map();   // root → { at, html?, pending? }
+  const deviceBoard = root => {
+    const c = devCache.get(root);
+    if (c?.html && Date.now() - c.at < 5000) return c.html;
+    if (c?.pending) return c.pending;
+    const pending = new Promise(ok => execFile(process.execPath, [join(REPO_ROOT, 'core', 'device-board.mjs'), '--html', root],
+      { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 }, (err, out) => ok(err ? (c?.html || '<div class="devs dim">本机设备：这次没读到</div>') : out)))
+      .then(html => { devCache.set(root, { at: Date.now(), html }); return html; });
+    devCache.set(root, { ...c, pending });
+    return pending;
+  };
+
   async function dashboard(p) {
     const config = readConfig(p.root);
     const pack = await loadPack(p.root, config);
     const script = pack.dashboard ? resolve(p.root, pack.dashboard) : join(REPO_ROOT, 'core', 'dashboard.mjs');
     const fp = fingerprint(p.root, script);
+    // 项目数据指纹未变化时跳过重复的自动优化扫描，避免 /panel 与 /version 轮询重复做全量对账
+    if (lastOptFp.get(p.id) !== fp) {
+      lastOptFp.set(p.id, fp);
+      scheduleAutoOptimize(p.root, { onDone: () => { const c = cache.get(p.id); if (c) c.stale = true; } });
+    }
     const hit = cache.get(p.id)?.dead ? null : cache.get(p.id);
     if (hit) hit.used = Date.now();
     if (hit?.fp === fp) return hit;
@@ -219,8 +241,7 @@ export async function startServer({ roots, port = 9470, host = '127.0.0.1' }) {
       // 开着的页面定时来问：现在最新的是哪一版、后台是不是正在重新生成。顺便按需触发重新生成（数据变了才会真的生成）
       // 本机设备被什么占着：实时的（不跟看板缓存走），页面打开时和之后每 15 秒来取
       if (rest === '/devices') {
-        const { deviceBoardHtml } = await import('./device-board.mjs');
-        return send(200, deviceBoardHtml(p.root), 'text/html; charset=utf-8');
+        return send(200, await deviceBoard(p.root), 'text/html; charset=utf-8');
       }
       if (rest === '/version') {
         dashboard(p).catch(() => { /* 生成失败时页面照旧，打开时会报 */ });
@@ -269,7 +290,7 @@ export async function startServer({ roots, port = 9470, host = '127.0.0.1' }) {
         let b; try { b = JSON.parse(body); } catch { return send(400, JSON.stringify({ error: '不是 JSON' }), 'application/json'); }
         const ok = v => typeof v === 'string' && v.trim();
         const action = b.action === undefined ? 'decide' : b.action;
-        if (!['decide', 'bounce', 'approve', 'return', 'ack'].includes(action)) return send(400, JSON.stringify({ error: 'action 只能是 decide / bounce / approve / return / ack' }), 'application/json');
+        if (!['decide', 'bounce', 'approve', 'return', 'ack', 'answer', 'close-demand'].includes(action)) return send(400, JSON.stringify({ error: 'action 只能是 decide / bounce / approve / return / ack / answer / close-demand' }), 'application/json');
         // 同一个问题可能卡住好几条断言：一次答复覆盖一组阻塞项
         const blockerIds = action === 'ack' ? [].concat(b.blockers || b.blocker || []).map(String) : [];
         if (action === 'ack' && (!blockerIds.length || blockerIds.length > 200 || !blockerIds.every(x => /^B\d+$/.test(x)))) return send(400, JSON.stringify({ error: '缺阻塞项编号' }), 'application/json');
@@ -279,9 +300,36 @@ export async function startServer({ roots, port = 9470, host = '127.0.0.1' }) {
         const plan = action === 'decide' || action === 'bounce' ? 'finding' : null;
         if (!/^[A-Za-z0-9._-]+$/.test(b.demand || '') || (plan && !/^F\d+$/.test(b.finding || ''))) return send(400, JSON.stringify({ error: '缺需求 / finding' }), 'application/json');
         const note = ok(b.note) ? b.note.trim() : ok(b.quote) ? b.quote.trim() : '';
-        if (action !== 'approve' && !note) return send(400, JSON.stringify({ error: action === 'return' ? '写一句为什么退回、要怎么改' : action === 'ack' ? '写下你的答复' : '写下你的决定' }), 'application/json');
+        let closeStatus = null, closeSupersededBy = null;
+        if (action === 'close-demand') {
+          closeStatus = String(b.status || '').trim();
+          if (!['completed', 'superseded', 'cancelled'].includes(closeStatus)) return send(400, JSON.stringify({ error: 'status 只能是 completed / superseded / cancelled' }), 'application/json');
+          if (closeStatus === 'superseded') {
+            closeSupersededBy = String(b.superseded_by || '').trim();
+            if (!/^[A-Za-z0-9._-]+$/.test(closeSupersededBy)) return send(400, JSON.stringify({ error: '缺接替需求编号 superseded_by' }), 'application/json');
+          }
+        }
+        // answer：通用的看板答复（卡片自带「怎么答」，见 core/cards.mjs answerItem）。页面只给 key、选了第几个、写了什么；
+        // 命令从服务端现算的 next 卡片里取 —— 页面传来的东西不进命令词，只进 --quote / 选项序号
+        let answerArgv = null, answerLabel = '';
+        if (action === 'answer') {
+          if (!/^[A-Za-z0-9._-]+$/.test(b.demand || '') || !ok(b.key)) return send(400, JSON.stringify({ error: '缺需求 / 答的是哪一件' }), 'application/json');
+          const nx = await new Promise(done => { const ch = spawn(process.execPath, [join(REPO_ROOT, 'bin', 'acceptkit.mjs'), 'next', b.demand, '--json'], { cwd: p.root, env: { ...process.env, ACCEPTKIT_PROJECT: p.root }, stdio: ['ignore', 'pipe', 'ignore'] });
+            let out = ''; ch.stdout.on('data', d => { out += d; }); ch.on('close', () => { try { done(JSON.parse(out).cards || []); } catch { done([]); } }); });
+          const item = nx.filter(c => c.kind === 'attention').flatMap(c => c.answer || []).find(x => x.key === b.key);
+          if (!item) return send(409, JSON.stringify({ held: true, error: '这件事已经不用你答了（答过了，或执行者撤下了），页面刷新一下' }), 'application/json; charset=utf-8');
+          const i = b.choice === undefined || b.choice === null || b.choice === '' ? null : Number(b.choice);
+          const opt = i === null ? null : (item.options || [])[i];
+          if (i !== null && !opt) return send(400, JSON.stringify({ error: '选项不对，刷新一下再选' }), 'application/json');
+          if (!opt && item.pick === 'required') return send(400, JSON.stringify({ error: '先选一项' }), 'application/json');
+          if (!opt && !note) return send(400, JSON.stringify({ error: '选一项，或写下你的答复' }), 'application/json');
+          answerArgv = [...item.argv, ...(opt ? opt.args : [])]; answerLabel = opt ? opt.label : '';
+        }
+        if (action !== 'approve' && action !== 'answer' && action !== 'close-demand' && !note) return send(400, JSON.stringify({ error: action === 'return' ? '写一句为什么退回、要怎么改' : action === 'ack' ? '写下你的答复' : '写下你的决定' }), 'application/json');
         b.by = ownerIdentity();
-        b.quote = action === 'approve' ? `看板上点了「${ok(b.button) ? b.button.trim() : '批准'}」${note ? '：' + note : ''}` : note;
+        b.quote = action === 'approve' ? `看板上点了「${ok(b.button) ? b.button.trim() : '批准'}」${note ? '：' + note : ''}`
+          : action === 'close-demand' ? (note || (closeStatus === 'superseded' ? `看板确认由 ${closeSupersededBy} 接替并归档` : closeStatus === 'completed' ? '看板确认结案归档' : '看板确认取消并归档'))
+          : action === 'answer' ? (answerLabel ? `看板上选了「${answerLabel}」${note ? '：' + note : ''}` : note) : note;
         const target = plan ? ['--finding', b.finding] : [];
         // 答阻塞：blockers <D> --ack <B> --answer <原话> --by <主人>（不是 plan 子命令）
         const runOne = cmdArgs => new Promise(done => {
@@ -292,11 +340,27 @@ export async function startServer({ roots, port = 9470, host = '127.0.0.1' }) {
         });
         let r = { code: 0, out: '' };
         // 一组阻塞一条命令答完（逐条答的话中途失败会留下一半答了、一半没答）；原话用 --k=v 传，以 -- 开头也不会被当成参数
-        if (action === 'ack') r = await runOne(['blockers', b.demand, `--ack=${blockerIds.join(',')}`, `--answer=${b.quote}`, `--by=${b.by}`]);
+        if (action === 'answer') r = await runOne([...answerArgv, `--by=${b.by}`, `--quote=${b.quote}`]);
+        else if (action === 'ack') r = await runOne(['blockers', b.demand, `--ack=${blockerIds.join(',')}`, `--answer=${b.quote}`, `--by=${b.by}`]);
+        else if (action === 'close-demand') r = await runOne(['demand', 'close', b.demand, `--status=${closeStatus}`, ...(closeSupersededBy ? [`--superseded-by=${closeSupersededBy}`] : []), `--by=${b.by}`, `--why=${b.quote}`]);
         else r = await runOne(['plan', action, b.demand, ...target, `--by=${b.by.trim()}`, `--quote=${b.quote.trim()}`]);
-        if (r.code === 0 && cache.get(p.id)) cache.get(p.id).stale = true;
+        // 批准被拒一律是执行者那边的活（用例要重评 / 重走查、评审单有错）：原因不给 owner 看，进点击留底和执行者的 next 卡片；
+        // 页面只说单子撤下了、补好会再出现，并刷新（看板随即按 next 不再给这份单子）
+        const held = action === 'approve' && r.code !== 0;
+        if ((r.code === 0 || held) && cache.get(p.id)) cache.get(p.id).stale = true;
         // 每次点击都留底（成功和失败都记）：owner 说「我答过」时，能查到他点没点、写没写进去、为什么没写进去
-        try { mkdirSync(join(p.root, 'state'), { recursive: true }); appendFileSync(join(p.root, 'state', 'decide-log.jsonl'), JSON.stringify({ at: new Date().toISOString(), action, demand: b.demand, finding: b.finding || null, blockers: blockerIds, by: b.by, quote: b.quote, ok: r.code === 0, out: r.out.split('\n').slice(-3).join(' ') }) + '\n'); } catch { /* 留底失败不挡答复 */ }
+        try { mkdirSync(join(p.root, 'state'), { recursive: true }); appendFileSync(join(p.root, 'state', 'decide-log.jsonl'), JSON.stringify({ at: new Date().toISOString(), action, demand: b.demand, finding: b.finding || null, blockers: blockerIds, ...(action === 'answer' ? { key: b.key, choice: answerLabel || null } : {}), ...(action === 'close-demand' ? { status: closeStatus, superseded_by: closeSupersededBy } : {}), by: b.by, quote: b.quote, ok: r.code === 0, out: r.out.split('\n').slice(-3).join(' ') }) + '\n'); } catch { /* 留底失败不挡答复 */ }
+        // 内部消化唤醒：owner 在看板答复成功后，若该需求没有活着的 wait 且队列里出现了执行者能做的卡片，静默唤醒原会话续跑（绝不阻塞页面响应）
+        if (r.code === 0 && action !== 'close-demand') {
+          runOne(['next', b.demand, '--json']).then(nx => {
+            if (nx.code !== 0) return;
+            let cards = [];
+            try { cards = JSON.parse(nx.out).cards || []; } catch { return; }
+            if (!cards.some(c => c.kind !== 'attention')) return;
+            return wakeDemand(p.root, b.demand, { reason: `看板提交 ${action}` });
+          }).catch(() => { /* 唤醒失败只记日志，不影响看板 */ });
+        }
+        if (held) return send(409, JSON.stringify({ held: true, error: '这份单子执行者还要补一下，已先撤下；补好会重新出现在这里请你批' }), 'application/json; charset=utf-8');
         return send(r.code === 0 ? 200 : 422, JSON.stringify(r.code === 0 ? { ok: true, out: r.out } : { error: r.out.split('\n').slice(-2).join(' ') }), 'application/json; charset=utf-8');
       }
       return send(404, 'not found');
@@ -305,8 +369,10 @@ export async function startServer({ roots, port = 9470, host = '127.0.0.1' }) {
   await new Promise((ok, fail) => { server.once('error', fail); server.listen(port, host, ok); });
   // 服务关了，常驻看板进程一起收（IPC 连着时它们会把服务进程拖住不退）
   server.on('close', () => { for (const ch of kids) ch.kill(); cache.clear(); });
-  // 起来就在后台把各项目的看板生成好：大项目生成要几秒，别让第一个打开的人等
-  for (const p of projects) dashboard(p).catch(() => { /* 打开时会如实报错 */ });
+  // 起来就在后台把各项目的看板生成好（dashboard 内按指纹首次静默触发内部状态自动优化）
+  for (const p of projects) {
+    dashboard(p).catch(() => { /* 打开时会如实报错 */ });
+  }
   const real = server.address().port;
   return { server, port: real, url: `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${real}`, projects };
 }

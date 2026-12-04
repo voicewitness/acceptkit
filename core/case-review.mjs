@@ -19,7 +19,7 @@ export const GATE_MIN = 2;
 // 每个维度：人话名、评谁、问什么、各分含义、复述格式。标准写在这里随评审包下发，不靠提示词
 export const DIMS = {
   A1: { label: '能照着做', on: 'action', question: '不熟业务的人能不能照着做：在哪、做什么、输入什么',
-    levels: { 0: '没有动作（是一句结论 / 说明），或塞着机器的计划（JSON、空值）', 1: '要猜在哪一页、做什么或输入什么（例：「执行注入计划 X」）', 2: '在哪、做什么、输入什么都有，只缺手势 / 等待 / 文案这类不改变路径的细节（例：按钮要滑动才看得到）', 3: '照着做不会走错，界面字核对得上' },
+    levels: { 0: '没有动作（是一句结论 / 说明），或塞着机器的计划（JSON、空值）', 1: '要猜在哪一页、做什么或输入什么（例：「执行注入计划 X」）；说了哪一页、没说怎么进到这一页的也算要猜（例：「打开引擎诊断台 Decisions 页」，入口在哪没写）', 2: '在哪（连同怎么进到那一页）、做什么、输入什么都有，只缺手势 / 等待 / 文案这类不改变路径的细节（例：按钮要滑动才看得到）', 3: '照着做不会走错，界面字核对得上' },
     restate: '{ where: "<在哪>" | { app: true }, do: "<做什么>", input: "<输入什么>" | { none: true, why } }。三项都要逐字摘自这一步的文字、参数（名=值）、操作的人看步骤或配置集项（见 facts 的 step_text / param / op_human / config_set），不要自己概括；步骤只写了「在 app 里」没写哪一页的，where 写 { app: true }（这本身说明在哪写得不具体，分数照实给）' },
   A2: { label: '该不该是操作集', on: 'action', question: '这段做法该引用已有操作、新建操作，还是就地写',
     levels: { 0: '照抄了别处已有的多步做法，又写得不全', 1: '库里有同样的做法却没引用，或引用的操作不能用（观测类 / 本平台没有人看步骤）', 2: '判断合理但引用的操作还缺一点（例：缺参数说明）', 3: '成熟做法引用了操作集，一次性的就地写清' },
@@ -50,7 +50,7 @@ export const DIMS = {
     restate: '{ pre: [{ how: "op:<操作 id>" | "manual", why }], missing: ["<步骤里用到、却没登记成前置的条件，原文里的字>"] }（pre 和登记的前置一一对应，没有写 []；missing 有内容时 C2 照实给低分）；改法：acceptkit clarify <用例> --precondition-set <序号|new> --text … --how op:<操作>|manual --why …' },
   R1: { label: '验到需求', on: 'case', question: '需求里每一句主张，有没有一条 role=claim 的预期在验它',
     levels: { 0: '只有对照和前置检查，没有验需求本身的预期', 1: '有主张没被任何预期验到', 2: '都验到了，个别预期验得间接', 3: '每个主张都有直接的预期' },
-    restate: '{ map: [{ surface: "<改动面 / 需求主张>", expect: "<预期 id>" | null }] }：没有任何预期在验的改动面 expect 写 null（有 null 最多 1 分）' },
+    restate: '{ map: [{ surface: "<改动面 / 需求主张>", expect: "<预期 id>" | null }] }：没有任何预期在验的改动面 expect 写 null（有 null 最多 1 分）；改动面里写在 surface_uncovered 事实中的不验部分（已登记、交 owner 认），expect 写 "uncovered"，不算 null' },
 };
 const ACTION_DIMS = ['A1', 'A2', 'A3', 'A4', 'A5'], EXPECT_DIMS = ['E1', 'E2', 'E3'];
 export const DIM_LABEL = Object.fromEntries(Object.entries(DIMS).map(([k, d]) => [k, d.label]));
@@ -136,7 +136,9 @@ export function collectFacts(c, ctx) {
     for (const nm of names) { const st = nameState(nm);
       F(at, `ui_name_${st}`, `界面字「${nm}」：${{ found: '被测代码里找得到', missing: '被测代码里逐字找不到', unknown: '查不了（没登记被测仓或搜索出错）' }[st]}`, st === 'missing' ? { dim: 'A1', max: 1 } : st === 'unknown' ? { dim: 'A1', max: 2 } : null); }
     const si = stepInput(n, ops);
-    F(at, 'step_input', `触发来源（工具算的）：${si.from}${si.by !== 'none' ? `（依据：${si.by}${si.op ? ' ' + si.op : ''}）` : ''}`,
+    // 盲审只看包：节点 / 操作上写的「为什么不真实触发」要进事实，以前只给来源不给理由，盲审把写了理由的二十多步一律判成「没写理由」
+    const siWhy = si.from !== 'real' ? String(si.decl?.why || reg?.why || '').trim() : '';
+    F(at, 'step_input', `触发来源（工具算的）：${si.from}${si.by !== 'none' ? `（依据：${si.by}${si.op ? ' ' + si.op : ''}）` : ''}${siWhy ? `；为什么不真实触发：${siWhy}` : ''}`,
       si.from === 'unknown' ? { dim: 'A3', max: 1 } : si.from === 'injected' && !String(si.decl?.why || reg?.why || '').trim() ? { dim: 'A3', max: 0 } : null);
     if (!n.op_id && text.trim()) { const dup = dupOf(text); if (dup.length) F(at, 'dup_inline', `同一段文字在 ${dup.length} 条别的用例里也有（${dup.slice(0, 4).join('、')}）却没做成操作`, { dim: 'A2', max: 1 }); }
     if (!(n.children || []).length && !(n.expect || []).length) F('case', 'action_dead_end', `${x.pos}「${text.slice(0, 40)}」下面既没有预期也没有下一步`, { dim: 'C1', max: 0 });
@@ -169,7 +171,9 @@ export function collectFacts(c, ctx) {
       if (bc.from === 'step') {
         const st = chain.find(y => y.ref === bc.step || y.pos === bc.step);
         if (!st) F(at, 'because_step_off_chain', `because.step ${bc.step} 不是这条预期链上的动作`, { dim: 'E1', max: 0 });
-        else { const src = [st.n.op || '', ...Object.values(st.n.params || {}).map(String), ...(st.n.op_id ? expandHuman(ops, st.n.op_id, new Set(), platform) : [])];
+        // 操作的人看步骤带 {param.x} 模板：填上这一步的参数再比（clarify 写入时就是按填好的认的；以前这里用没填的模板，「点击「Repost」tab」被判成找不到）
+        else { const hs = st.n.op_id ? expandHuman(ops, st.n.op_id, new Set(), platform) : [];
+          const src = [st.n.op || '', ...Object.values(st.n.params || {}).map(String), ...hs, ...fillHuman(hs, st.n.params || {})];
           if (!inSrc(bc.input, src)) F(at, 'because_input_absent', `because.input「${String(bc.input || '').slice(0, 40)}」在那一步的文字 / 参数 / 操作步骤里找不到`, { dim: 'E1', max: 1 }); }
         if (oreg?.reads === 'startup-state') S(at, 'E1', 'reads_state_from_step', '观测读的是启动后状态，because 却说是某一步产生的');
       } else if (bc.from === 'state') {
@@ -196,13 +200,17 @@ export function collectFacts(c, ctx) {
   }
   // 整条用例
   const pres = [].concat(c.preconditions || []);
-  pres.forEach((p, i) => { const t = typeof p === 'string' ? p : (p.text || ''); F('case', 'precondition', `#${i} ${t}${p?.op_id ? `（@${p.op_id}）` : ''}`);
+  pres.forEach((p, i) => { const t = typeof p === 'string' ? p : (p.text || ''); // 人工确认的理由要进事实：不给盲审员看，C2「前置可建立」只能按一句话判
+    F('case', 'precondition', `#${i} ${t}${p?.op_id ? `（@${p.op_id}）` : ''}${p?.manual?.why ? `（人工确认：${p.manual.why}）` : ''}`);
     if (!(p && typeof p === 'object' && (p.op_id || p.manual))) F('case', 'pre_no_how', `前置 #${i} 只有一句话，没写用哪个操作建立、也没写人工怎么确认`, { dim: 'C2', max: 1 });
     if (p?.op_id && !ops[p.op_id]) F('case', 'pre_op_unknown', `前置 #${i} 引用的操作 ${p.op_id} 不存在`, { dim: 'C2', max: 1 }); });
   const claims = nodes.flatMap(x => (x.n.expect || []).filter(e => roleOf(e) === 'claim').map(e => e.id));
   if (!claims.length) F('case', 'no_claim', '没有 role=claim 的预期：只有对照和前置检查', { dim: 'R1', max: 0 });
   F('case', 'claims', `验需求的预期：${claims.join('、') || '（无）'}`);
-  for (const s of surfaces) F('case', 'surface', `改动面 ${s.id}：${String(s.change || '').slice(0, 200)}`);
+  // 改动面里登记过「这一面没验什么」的（评审单上 owner 批准时看得到、要他认），R1 不按漏验算；没登记的才算漏
+  for (const s of surfaces) { F('case', 'surface', `改动面 ${s.id}：${String(s.change || '').slice(0, 200)}`);
+    const unc = String(s.uncovered || '').trim();
+    if (unc && !/^(无|没有|none|n\/a)$/i.test(unc)) F('case', 'surface_uncovered', `改动面 ${s.id} 登记的不验部分（owner 批评审单时认）：${unc.slice(0, 1200)}`); }
   return { facts, signals };
 }
 
@@ -297,7 +305,8 @@ export function checkExtract(it, x, c, ctx) {
   const nodes = walk(c);
   if (it.on === 'action') {
     const n = nodes.find(y => y.ref === it.at).n, human = n.op_id ? expandHuman(ops, n.op_id, new Set(), platform) : [];
-    const src = [n.op || '', ...human, ...fillHuman(human, n.params || {}), ...Object.entries(n.params || {}).flatMap(([k, v]) => { const s = typeof v === 'string' ? v : JSON.stringify(v); return [s, `${k}=${s}`]; }), JSON.stringify(n.params || {}), ...(n.config || []).flatMap(id => (sets[id]?.items || []).map(i => `${i.key}=${i.value}`))];
+    // 评审包把人看步骤用「 → 」拼成一行给盲审看：照抄跨步骤的一段也认（以前逐条比，跨两步的原文被判成不是原文，实测两轮卡住）
+    const src = [n.op || '', ...human, ...fillHuman(human, n.params || {}), human.join(' → '), fillHuman(human, n.params || {}).join(' → '), ...Object.entries(n.params || {}).flatMap(([k, v]) => { const s = typeof v === 'string' ? v : JSON.stringify(v); return [s, `${k}=${s}`]; }), JSON.stringify(n.params || {}), ...[...[].concat(c.config || []), ...nodes.flatMap(y => [].concat(y.n.config || []))].flatMap(id => (sets[id]?.items || []).flatMap(i => [`${i.key}=${i.value}`, String(i.value)]))]; // 配置集（用例级、祖先节点上的也算）里的取值也是这一步的原文：mock 步的值只写在配置集里
     if (it.dim === 'A1') {
       if (!(x.where && (x.where.app === true || inSrc(x.where, src)))) return 'where 要是原文（步骤 / 操作步骤 / 参数）里的字，或 { app: true }';
       if (!inSrc(x.do, src)) return 'do 要是原文里的字';
@@ -320,7 +329,9 @@ export function checkExtract(it, x, c, ctx) {
   }
   if (it.on === 'expect') {
     const x0 = nodes.find(y => (y.n.expect || []).some(e => e.id === it.at)), e = x0.n.expect.find(y => y.id === it.at), b = obsOf(e);
-    if (it.dim === 'E1') return canon(x.because) === canon(e.because) ? null : 'because 要原样复述用例里的 because（用例里没有就先 clarify 写进去）';
+    // from 由有没有 step 推得出（from: "step"），盲审照 how 抄 step / input / why 三项时常漏掉它：比对时两边都去掉 from，其余逐字
+    if (it.dim === 'E1') { const nf = b => { if (!b || typeof b !== 'object') return b; const { from, ...rest } = b; return rest; };
+      return canon(nf(x.because)) === canon(nf(e.because)) ? null : 'because 要原样复述用例里的 because 的 step、input、why（逐字，用例里没有就先 clarify 写进去）'; }
     if (it.dim === 'E2') { const oh = b?.op ? expandHuman(ops, b.op, new Set(), platform) : [], see = [].concat(e.see || []), src = [...see, see.join(' → '), ...oh, ...fillHuman(oh, b?.params || {}), fillHuman(oh, b?.params || {}).join(' → ')];
       for (const k of ['page', 'row', 'pass_when']) if (!inSrc(x[k], src)) return `${k} 要是 see 或观测操作步骤里的字`; return null; }
     if (it.dim === 'E3') { const checks = b?.checks || [], map = [].concat(x.map || []);
@@ -339,7 +350,13 @@ export function checkExtract(it, x, c, ctx) {
     for (const p of a) { const m = String(p.how || '').match(/^op:(.+)$/); if (!(m || p.how === 'manual')) return 'how 只能是 op:<操作> / manual'; if (m && !ops[m[1]]) return `操作 ${m[1]} 不存在`; if (!String(p.why || '').trim()) return 'pre 每项要写 why'; }
     return null; }
   if (it.dim === 'R1') { const ids = new Set(nodes.flatMap(y => (y.n.expect || []).filter(e => roleOf(e) === 'claim').map(e => e.id)));
-    const m = [].concat(x.map || []); if (!m.length) return 'map 至少一项'; const off = m.find(v => v.expect !== null && !ids.has(v.expect)); return off ? `${off.expect} 不是 role=claim 的预期（改动面没有预期在验就写 expect: null）` : null; }
+    const m = [].concat(x.map || []); if (!m.length) return 'map 至少一项';
+    // "uncovered" = 改动面里登记过、交 owner 认的不验部分（rubric 允许）；评审单上没登记不验部分的，不认这个写法
+    const hasUnc = (ctx.surfaces || []).some(s => String(s.uncovered || '').trim() && !/^(无|没有|none|n\/a)$/i.test(String(s.uncovered).trim()));
+    // 改动面明说的反例（「反例走 F」）由对照预期在验：映射到存在的非主张预期也收，分数照 rubric 按「验得间接」给（实测一批 7 条都被拒，盲审给的 2 分是对的）
+    const allIds = new Set(nodes.flatMap(y => (y.n.expect || []).map(e => e.id)));
+    const off = m.find(v => v.expect !== null && !ids.has(v.expect) && !allIds.has(v.expect) && !(v.expect === 'uncovered' && hasUnc));
+    return off ? (off.expect === 'uncovered' ? '评审单上这条用例的改动面没登记不验的部分，不能写 uncovered（没有预期在验就写 null）' : `${off.expect} 不是 role=claim 的预期（改动面没有预期在验就写 expect: null；登记过的不验部分写 "uncovered"）`) : null; }
   return null;
 }
 

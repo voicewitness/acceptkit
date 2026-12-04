@@ -5,12 +5,13 @@
 // 存量用例按基线登记（doctor --fix），基线里已有的问题记为质量债，只提示不拦；改过的用例只拦新增的问题。
 // 晚于基线加进来的规则写 since（日期）：对基线里的存量用例只提示，对新用例照常拦 —— 加一条规则不该把存量一夜卡死。
 // 个别断言确实要例外：在断言或节点上写 quality_waive: [{ rule: "Q04", why: "…" }]，理由进报告。
+// 标了 waiveNeeds: 'owner' 的规则（接受风险类），豁免还要 by + quote（owner 原话），没有就不算豁免。
 //
 // 机器判断不了的写成 QUESTIONS：新建用例和评审时列出来，由作者 / 评审人逐条回答。
 // 项目特有的规则（某个已淘汰的观测面、某类用例必须带的守卫）由 pack.qualityRules 追加，格式同 RULES。
 import { guardsOf, nonUiRead, bindingOf, walkClaims, claimExpectIds } from './evidence-gate.mjs';
 import { claimWordsOf, effectClaims, uncoveredClaims, opLayers, fmtMissing, LAYERS, observePointsOf, projectHasLayer, RESEARCH_STEPS } from './claims.mjs';
-import { recipeFor } from './ops.mjs';
+import { recipeFor, readsHostFile, writesFiles } from './ops.mjs';
 import { normalizePlatforms } from './platform.mjs';
 import { loadQualityBaseline } from './store/db.mjs';
 import { hostOfCase } from './hosts.mjs';
@@ -64,20 +65,9 @@ const norm = s => String(s).replace(/\s+/g, '').replace(/[0-9]+/g, '#');
 const CODE_TOKEN = /\b[A-Za-z][A-Za-z0-9]*(?:[_.:\/][A-Za-z0-9]+)+|\b[a-z]+[A-Z][A-Za-z0-9]*|[{\[]\s*["'{]/g;
 export const codeTokens = s => [...new Set(String(s || '').match(CODE_TOKEN) || [])];
 const ASSERT_MAX = 80, CLAIM_MAX = 40, CLAIM_FANOUT = 7;
-// 行话：读的人得先弄懂一个概念才看得懂句子的词。用例正文（标题、为什么、操作、断言）是要念给人听的，
-// 结论尤其如此。内核只带通用的几条；项目自己的行话写在配置 quality.jargon（[{ match: 正则, say: 改成怎么说 }]）。
-// 内核自己的规则文字也过这份清单（test/case-quality-wording.test.mjs）：检查者说行话，这道闸永远不会把自己标红。
-export const JARGON = [
-  { match: '[两多反双单正]臂|臂\\s?[A-Za-z0-9一二]|(?<![手])臂(?=[：:，,、）)])', say: '直接写这一支的条件（例：「featureX = true 时」）；要指对照就写「对照组」「改动前 / 改动后」' },
-  // 「有牙 / 没牙」：owner 多次反馈听不懂（2026-11-18 起禁用）
-  { match: '[有没无长带证]牙|牙齿', say: '直接说「功能坏了这条会不会失败」：会失败就写「能抓出问题」，不会就写「功能坏了也照样通过」' },
-];
-/** 文本里命中的行话 → [{ term, say }] */
-export function jargonHits(text, list = JARGON) {
-  const out = [];
-  for (const j of list) { const m = new RegExp(j.match, 'u').exec(String(text || '')); if (m) out.push({ term: m[0], say: j.say }); }
-  return out;
-}
+// 行话清单在 core/jargon.mjs（看板上给 owner 看的字段共用一份）
+export { JARGON, jargonHits } from './jargon.mjs';
+import { JARGON, jargonHits } from './jargon.mjs';
 
 /** 遍历：每个节点给出 { n, path, parent, siblings } */
 function walkNodes(tree, fn, path = [], parent = null) {
@@ -103,7 +93,8 @@ export const RULES = [
     why: '只有界面通道（exec=ui / web 的配方）会在读到值的那一刻截图；用诊断 / 日志配方读，observe 重跑多少次都补不上那张图，结论一直是「证据不全」',
     fix: 'observe.op 换成在 app 页面上读值的配方（ops set 时写清进到哪一页、读画面上哪几个字；app 自带的调试页也算界面）；界面上确实看不到，才写 via + why_not_ui',
     // 冒烟项读的多是装配结果、决策计数这类运行时值，本来就不在界面上，不套这条
-    check: ({ c, ops }) => !ops || c.kind === 'probe' || c.kind === 'smoke' ? [] : expects(c).flatMap(({ e }) => normalizePlatforms(c).flatMap(p => {
+    // 前置检查（role=precondition）读的是装配就绪这类运行时值，和冒烟项同理：它只决定这条用例能不能往下跑，不是界面上验的结论
+    check: ({ c, ops }) => !ops || c.kind === 'probe' || c.kind === 'smoke' ? [] : expects(c).filter(({ e }) => e.role !== 'precondition').flatMap(({ e }) => normalizePlatforms(c).flatMap(p => {
       const x = nonUiRead(e, p, ops, hostOfCase(c, p));
       return x ? [{ at: e.id, msg: `${p} 上用 ${x.op} 读（exec=${x.exec}），不是界面通道，截不到读到值那一刻的图` }] : [];
     })) },
@@ -261,12 +252,14 @@ export const RULES = [
     why: '发布、删除、清空、触发这类外发或破坏性动作，只写在操作文字里时，执行到一半才发现要人确认，整段记阻塞',
     fix: '节点上写 danger: { kind: "publish|delete|…", confirm: "执行前要谁点头" }；卸载类在断言上写 requires_uninstall + uninstall_why',
     check: ({ c, cfg }) => { const out = [];
-      // 英文词按整词匹配（is_delete 这类字段名不算）；动作词后面是名词（删除动作、发布记录）不算
+      // 英文词按整词匹配（is_delete 这类字段名不算）；动作词后面是名词（删除动作、发布记录、publish 埋点）不算
       const words = `${DANGER_OP}${cfg.dangerOps ? `|${cfg.dangerOps}` : ''}`.split('|').map(w => /^[a-z]+$/i.test(w) ? `(?<![\\w])${w}(?![\\w])` : w).join('|');
-      const re = new RegExp(`(${words})(?!动作|记录|状态|结果|链路|逻辑|面|腿|单号)`, 'i');
+      const re = new RegExp(`(${words})(?!\\s?(?:动作|记录|状态|结果|链路|逻辑|面|腿|单号|埋点|事件))`, 'gi');
+      // 否定说法（不发布、没有 publish、不该去平台发布）不是要做的动作：逐个命中看，前面几个字里是否定词就跳过
+      const NEG = /(不|没有|没|别|勿|无需|不要|不该|不能)\s?\S{0,6}$/;
       walkNodes(c.tree, ({ n, path }) => {
         let op = String(n.op || ''); for (let k = 0; k < 5 && /\{[^{}]*\}/.test(op); k++) op = op.replace(/\{[^{}]*\}/g, '…');
-        const m = re.exec(op);
+        const m = [...op.matchAll(re)].find(x => !NEG.test(op.slice(Math.max(0, x.index - 10), x.index)));
         if (!m || READ_ONLY_BEFORE.test(op.slice(0, m.index)) || n.danger || (n.expect || []).some(e => e.requires_uninstall)) return;
         out.push({ at: `节点 ${path}`, msg: `「${op.slice(0, 30)}」含危险动作「${m[0]}」，没有 danger 标记` });
       });
@@ -368,10 +361,24 @@ export const RULES = [
     check: ({ c, cfg = {} }) => {
       const list = [...JARGON, ...(cfg.jargon || [])], out = [];
       const scan = (at, field, text) => { const h = jargonHits(text, list); if (h.length) out.push({ at, msg: `${field}里有「${h.map(x => x.term).join('」「')}」—— ${h[0].say}` }); };
+      // 看板上给 owner 看的字段都扫：不只标题 / 操作 / 断言，还有前提、怎么看、豁免理由、为什么不在界面上验、因果说明、守卫理由
+      const why = x => (x && typeof x === 'object' ? x.why : null);
       scan('用例', '标题', c.title); scan('用例', '为什么', c.why);
+      [].concat(c.preconditions || []).forEach((p, i) => { scan(`前提 #${i}`, '前提', typeof p === 'string' ? p : p?.text); scan(`前提 #${i}`, '前提的说明', p?.manual?.why); });
+      if (c.unexecutable && typeof c.unexecutable === 'object') { scan('用例', '跑不了的原因', c.unexecutable.why); scan('用例', '要补什么', c.unexecutable.fix); }
       walkNodes(c.tree, ({ n, path }) => {
         scan(`节点 ${path}`, '操作', n.op);
-        for (const e of n.expect || []) scan(e.id, '断言', e.assert);
+        scan(`节点 ${path}`, '输入来源的说明', why(n.input));
+        for (const w of [].concat(n.quality_waive || [])) scan(`节点 ${path}`, '豁免理由', why(w));
+        for (const e of n.expect || []) {
+          scan(e.id, '断言', e.assert);
+          for (const s of [].concat(e.see || [])) scan(e.id, '怎么看', typeof s === 'string' ? s : s?.text || s?.do);
+          scan(e.id, '为什么不在界面上验', e.why_not_ui);
+          scan(e.id, '因果说明', why(e.because));
+          scan(e.id, '输入来源的说明', why(e.input));
+          for (const w of [].concat(e.quality_waive || [])) scan(e.id, '豁免理由', why(w));
+          for (const g of e.observe ? guardsOf(e.observe) : []) scan(e.id, '守卫的理由', why(g));
+        }
       });
       walkClaims(c.claims, ({ cl, path }) => scan(`主张 ${path}`, '结论树', cl.text));
       return out;
@@ -434,6 +441,64 @@ export const RULES = [
       if (MULTI_ACTION.test(t)) why.push('连着写了几个动作');
       if (why.length) out.push({ at: id, msg: `「${t.slice(0, 24)}…」${why.join('，')}` });
     }); return out; } },
+  // owner 指出（2026-11-30）：一步写着「把某一组输入交给某个入口」，挂的操作却一次跑完全部输入、全部入口，节点上的参数没传进去 ——
+  // 步骤说的和实际跑的不是一回事，预期也对不上是哪一次输入的结果。存量也拦。只查带命令模板的操作：内置执行器按参数名直接取值，不在此列
+  { id: 'Q41', level: 'block', title: '步骤上写的参数要真的交给操作',
+    why: '节点上写了这一步的输入（参数），挂的操作却不用它：执行时跑的是操作里写死的一整批输入，这一步到底验了哪一次输入、预期对的是哪次结果，都说不清',
+    fix: '把操作改成按参数只跑这一次输入（命令里用 {param.名}），一次输入、一个入口一步；要一眼看全几次输入的结果，用分组节点把这几步收在一起',
+    check: ({ c, ops }) => { if (!ops) return []; const out = [];
+      walkSteps(c.tree, ({ id, n }) => {
+        const o = n.op_id && ops[n.op_id]; if (!o || !n.params || n.kind === 'group') return;
+        const recs = Object.entries(o.platforms || {}).filter(([k, r]) => k.split('@')[0] === c.platform && !r.absent).map(([, r]) => r);
+        if (!recs.some(r => (r.steps || []).some(x => x && typeof x.cmd === 'string'))) return;
+        const txt = JSON.stringify(o), unused = Object.keys(n.params).filter(k => !txt.includes(`{param.${k}}`) && !txt.includes(`{param.${k}.`));
+        if (unused.length) out.push({ at: id, msg: `参数 ${unused.join('、')} 没交给操作 ${n.op_id}（它的命令里没有 {param.${unused[0]}}）` });
+      }); return out; } },
+  // owner 指出（2026-11-30）：一步发出一整批输入，下面几个分组（「C1 两步序列的正向语义」「C2 反向与边界」）只是给预期分类的标签，
+  // 分组里一步操作都没有 —— 读的人分不清每条预期对的是哪一次输入，分组名也只是代号加概念词。存量也拦
+  { id: 'Q43', level: 'block', title: '分组要装步骤，不能只挂预期；分组名写这组在做什么',
+    why: '分组下没有步骤、预期直接挂在分组上：预期对的是前面那一大步里哪一次输入，看板上看不出来；分组名前面的编号（C1、D3）读的人不认识',
+    fix: '一次输入一步：把那一大步拆开，每次输入是分组下的一步，预期挂在产生它的那一步上；分组名直接写这组在做什么（例：「先进拍摄页再发布」），不加编号',
+    check: ({ c }) => { const out = [];
+      walkSteps(c.tree, ({ id, n }) => {
+        if (n.kind !== 'group') return;
+        if ((n.expect || []).length && !(n.children || []).some(k => k.kind !== 'group'))
+          out.push({ at: id, msg: `分组「${String(n.op || '').slice(0, 20)}」下没有步骤，挂了 ${n.expect.length} 条预期` });
+        const code = /^[A-Z]{1,2}\d+[A-Z]?\s/.exec(String(n.op || ''));
+        if (code) out.push({ at: id, msg: `分组名以编号「${code[0].trim()}」开头` });
+      }); return out; } },
+  { id: 'Q45', level: 'block', title: '预期从被测端读，不读别的步骤在本机写下的结果文件',
+    why: '注入 / 脚本把被测端当场的回执写进运行目录，再拿一个观测去读这份文件：读到的是工具的转述，没有从被测端（决策记录、诊断页、界面）独立读一遍；文件每跑一次被覆盖一次，结论对不上；评审单上它还被列成要人执行的操作步骤',
+    fix: '换成从被测端读的观测操作（决策记录、诊断页、界面读法）；被测端确实读不到，把这条预期改成人判或记成执行阻塞，别拿回执当证据',
+    check: ({ c, ops, cfgSets }) => { if (!ops) return []; const out = [];
+      // 只算「注入那一步自己写下的回执」：抓日志、抓调用记录这类从设备采下来的文件，读它就是从被测端读
+      const injected = new Set(); walkSteps(c.tree, ({ n }) => { const o = n.op_id && ops[n.op_id];
+        const from = n.input?.from || (typeof o?.input === 'string' ? o.input : o?.input?.from);
+        if (o && from === 'injected') for (const p of normalizePlatforms(c)) writesFiles(o, p, hostOfCase(c, p)).forEach(f => injected.add(f)); });
+      if (!injected.size) return out;
+      for (const { e } of expects(c)) { if (!e.observe) continue;
+        for (const p of normalizePlatforms(c)) { const b = bindingOf(e.observe, p);
+          const fs = b?.op && ops[b.op] ? readsHostFile(ops[b.op], p, hostOfCase(c, p), b.params || {}) : null;
+          const hit = (fs || []).map(f => f.split('/').pop()).find(f => injected.has(f));
+          if (hit) { out.push({ at: e.id, msg: `观测 ${b.op} 读的是注入那一步自己写下的回执 ${hit}，不是从被测端读的` }); break; } } }
+      return out; } },
+  // 实测（第二次）：一步写 6 个 mock 值只挂 1 条「6 个都换了」的预期；其中一个 key 坏了，读结果的人对不上是哪一个
+  { id: 'Q44', level: 'block', title: '一步写进多个输入值，每个值都要有自己的预期',
+    why: '几个输入挤在一步、用一条预期笼统地说「都变了」：其中一个坏了，结果对不上是哪一个；预期也没法和「哪一次输入」对应',
+    fix: '拆成每个值一步，各挂一条预期，预期里写明是哪个值；几个值必须一起才生效的（开关 + 取值），在预期里逐个写出 key',
+    check: ({ c, cfgSets }) => { if (!cfgSets) return []; const out = [], uses = {};
+      walkSteps(c.tree, ({ n }) => [].concat(n.config || []).forEach(k => { uses[k] = (uses[k] || 0) + 1; }));
+      [].concat(c.config || []).forEach(k => { uses[k] = 99; });
+      walkSteps(c.tree, ({ id, n }) => {
+        // 用例里多处共用的配置集是这组用例的环境开关，不算这一步的输入；只有这一步自己的配置集才是「这一次输入」
+        const items = [].concat(n.config || []).filter(k => uses[k] === 1).flatMap(k => (cfgSets[k]?.items || []).filter(i => (i.kind || 'mock') === 'mock'));
+        // 配置集挂在一步上，对它下面整棵子树都生效：子步骤上的预期也算这次输入的预期
+        const sub = []; (function w(x) { sub.push(...(x.expect || [])); (x.children || []).forEach(w); })(n);
+        if (items.length < 2 || sub.length >= items.length) return;
+        const txt = sub.map(e => [e.assert, e.see, e.rule, e.detail, JSON.stringify(e.observe || {})].flat().filter(Boolean).join(' ')).join('\n');
+        const miss = items.filter(i => !txt.includes(i.key)).map(i => i.key);
+        if (miss.length) out.push({ at: id, msg: `这一步写了 ${items.length} 个输入值，${miss.length} 个没在这一步的预期里出现：${miss.slice(0, 4).join('、')}${miss.length > 4 ? ' …' : ''}` });
+      }); return out; } },
   { id: 'Q37', level: 'block', since: '2026-11-25', title: '每一步、每条预期都要有操作步骤（先写大致的也行）',
     why: '第一次写用例时也大致知道进哪一页、看什么，只是不一定准（例：某个按钮要滑动才看得到）；一条预期连操作步骤都没有、一步是没填的模板，读的人和执行的人都无从下手',
     fix: '预期写 see：进哪一页、看哪一行、怎样算对（acceptkit clarify <用例> --expect <E> --see …）；步骤写成「动作 + 对象」，或挂带人看步骤的操作。跑过以后照实际做的改准',
@@ -472,7 +537,8 @@ export const RULES = [
       for (const [id, op] of unk) out.push({ at: id, msg: `「${op}」没说怎么触发（没挂登记了 --input 的操作，节点上也没写 input）` });
       return out;
     } },
-  { id: 'Q32', level: 'block', title: '一条用例至少要有一条断言经真实路径触发',
+  // 豁免它等于接受「这段只验了判定、没走真实组装」的风险：只认 owner 原话（by + quote），执行者一句 why 盖不掉
+  { id: 'Q32', level: 'block', waiveNeeds: 'owner', title: '一条用例至少要有一条断言经真实路径触发',
     why: '断言全是直接注入：这条用例和单测没有区别，真实路径上组装输入的那一段一次都没走过',
     fix: '至少有一条断言整条链都是真实路径（或只 mock 了全局信号）；不知道怎么真实触发：acceptkit consult <用例> --node <节点>',
     check: ({ c, ops, cfgSets }) => {
@@ -482,12 +548,29 @@ export const RULES = [
       return xs.some(x => x.from === 'injected') && !xs.some(countsAsReal)
         ? [{ at: '用例', msg: `${xs.length} 条断言没有一条经真实路径触发（直接注入的：${xs.filter(x => x.from === 'injected').map(x => x.id).join(' ')}）` }] : [];
     } },
+  // owner 指出（2026-11-30）：一条用例要证明的几件事全靠直接往判定入口喂事件，只因为冷启动那几条环境检查是真实的，Q32 就放过了。
+  // 存量用例也拦（同 Q32）：owner 指出的正是存量用例，只拦新用例等于这次没修。
+  // 按结论数：结论树的每个叶子，证实它的断言里至少有一条经真实路径；环境 / 观测工具自检不能替结论顶这个数
+  { id: 'Q42', level: 'block', waiveNeeds: 'owner', title: '每条结论至少要有一条断言经真实路径触发',
+    why: '结论全靠注入证实，等于这件事在真实交互下一次都没发生过；用例里别的断言（冷启动、工具自检）是真实的，替不了它',
+    fix: '给这条结论补一条真实交互触发的断言（真实界面操作、真实请求、宿主自己的发送口）；确实只能注入的，带 owner 原话豁免（clarify <用例> --waive Q42 --by … --quote …）',
+    check: ({ c, ops, cfgSets }) => {
+      if (!ops || NO_INPUT_KIND.has(c.kind) || !(c.claims || []).length) return [];
+      const xs = new Map(caseInputs(c, ops, cfgSets).map(x => [x.id, x])), out = [];
+      const leaf = (cl, path) => (cl.children || []).length ? cl.children.forEach((k, i) => leaf(k, `${path}.${i + 1}`)) : (() => {
+        const ids = [].concat(cl.proved_by || []).filter(id => xs.has(id));
+        if (ids.length && ids.some(id => xs.get(id).from === 'injected') && !ids.some(id => countsAsReal(xs.get(id))))
+          out.push({ at: `主张 ${path}`, msg: `「${String(cl.text || '').slice(0, 30)}」靠的 ${ids.join(' ')} 没有一条经真实路径触发` });
+      })();
+      c.claims.forEach((cl, i) => leaf(cl, String(i + 1)));
+      return out;
+    } },
   { id: 'Q33', level: 'warn', since: '2026-11-25', title: '直接注入的断言只算低分证据',
     why: '注入时手写的字段，正是真实世界里要由系统自己算出来的；注入通过只说明「输入对了判定就对」，说明不了「真实输入会是对的」',
     fix: '用例评审时 acceptkit consult <用例> --node <节点>：顺着代码线索追到真实情况下产生这个输入的入口，写成测法建议交 owner 定；他同意就改成真实触发。追不到也补不出入口，在这一步写 input.research 并登记 finding',
     check: ({ c, ops, cfgSets }) => !ops || NO_INPUT_KIND.has(c.kind) ? [] : caseInputs(c, ops, cfgSets).filter(x => x.from === 'injected')
       .map(x => ({ at: x.id, msg: x.research?.alt ? `直接注入；研究过的替代测法：${String(x.research.alt).slice(0, 40)}` : '直接注入，还没研究过不用注入怎么触发' })) },
-  { id: 'Q34', level: 'block', title: '手写的输入字段要说清是全局信号还是调用点字段；调用点字段不能只靠 mock',
+  { id: 'Q34', level: 'block', waiveNeeds: 'owner', title: '手写的输入字段要说清是全局信号还是调用点字段；调用点字段不能只靠 mock',
     why: '在步骤里手写调用点字段（本该由系统按这一次调用算出来的值），等于替系统把最容易出错的那一步做了；全局信号（全局特征、AB / 配置值）mock 不改变输入怎么组装，但也要让评审人知道为什么不用真值',
     fix: '节点或断言的 input.mocks 逐项写 { field, scope: global|call-site|tool, why }（tool = 操作自己的参数，如打到哪个入口，不进被测系统的输入）；mock-global 写 input.why；call-site 字段真要手写，写 why 并用 input.real_twin 指向一条证明同一结论的真实对照（real，或只 mock 了全局信号的 mock-global）',
     check: ({ c, ops, cfgSets }) => {
@@ -526,11 +609,12 @@ export const QUESTIONS = [
 
 const expects = c => { const out = []; walkNodes(c.tree, ({ n }) => (n.expect || []).forEach(e => out.push({ e, n }))); return out; };
 
-function waivedBy(c, f) {
+function waivedBy(c, f, rule = {}) {
   const lists = [];
   walkNodes(c.tree, ({ n }) => { if (n.quality_waive) lists.push(n.quality_waive); (n.expect || []).forEach(e => { if (e.id === f.at && e.quality_waive) lists.push(e.quality_waive); }); });
   if (c.quality_waive) lists.push(c.quality_waive);
-  return lists.flat().find(w => w.rule === f.rule && w.why);
+  const ownerOk = w => rule.waiveNeeds !== 'owner' || (String(w.by || '').trim() && String(w.quote || '').trim());
+  return lists.flat().find(w => w.rule === f.rule && w.why && ownerOk(w));
 }
 
 /** 检查一条用例 → [{ rule, level, title, at, msg, why, fix, waived? }] */
@@ -542,8 +626,8 @@ export function checkCase(c, { packRules = [], extraKeys = {}, cfg = {}, hosts =
     try { fs = r.check({ c, extraKeys: ek, cfg, hosts, ops, cfgSets }) || []; } catch (e) { fs = [{ at: '用例', msg: `规则执行出错：${e.message}` }]; }
     for (const f of fs) {
       const x = { rule: r.id, level: r.level, since: r.since, title: r.title, why: r.why, fix: r.fix, ...f };
-      const w = waivedBy(c, x);
-      out.push(w ? { ...x, waived: w.why } : x);
+      const w = waivedBy(c, x, r);
+      out.push(w ? { ...x, waived: w.why, ...(w.quote ? { waived_by: w.by, waived_quote: w.quote } : {}) } : x);
     }
   }
   return out;

@@ -86,16 +86,24 @@ export function fillHuman(lines, params = {}) {
 }
 
 /** → { status: clear|unclear|unexecutable, steps: [{ at, msg }], expects: [{ at, msg }] } */
+// 代码调用链 / 方法签名（smali、Java 类路径加方法、`->` 调用、`#method(*)`）：给人看的文字里不该有
+const CODE_TEXT = /L[a-z][\w$]*\/[\w/$]+;|->\s*[\w<>$]+\(|\w#\w+\(\*?\)|\(\*\)/;
+const DEFER_TEXT = /[（(]见(说明|原文|附件|备注|上文|下文)[)）]|照.{0,12}原文/;
 export function caseClarity(c, ops = {}) {
   if (c.unexecutable) return { status: 'unexecutable', why: String(c.unexecutable.why || c.unexecutable), steps: [], expects: [] };
   const steps = [], expects = [], plat = String(c.platform || '').split(/[,/]/)[0] || null;
+  [].concat(c.preconditions || []).forEach((p, i) => { const t = typeof p === 'string' ? p : String(p?.text || ''); if (CODE_TEXT.test(t) || CODE_TEXT.test(String(p?.manual?.why || ''))) steps.push({ at: `前置 #${i}`, level: 'missing', msg: `前置 #${i} 里是代码调用链 / 方法签名：写人话（要处在什么状态、怎么确认）` }); });
   walkSteps(c.tree, ({ id, n }) => {
     const t = String(n.op || '');
     const viaOp = n.op_id && humanOf(ops, n.op_id, plat).length;
     // 纯分组节点（只是分支标题，动作在下面）：不查这一步写得具体不具体
     if (n.kind === 'group') { for (const e of n.expect || []) void e; }
     // 步骤文字里塞着一段 JSON（做法、条件、命令、判据 …）：那是机器的计划，不是人能照做的一步 —— 写的时候就拦
-    if (n.kind === 'group') { /* 分支标题 */ }
+    if (n.kind === 'group') { if (CODE_TEXT.test(String(n.note || '')) || CODE_TEXT.test(t)) steps.push({ at: id, level: 'missing', msg: `分组 ${id} 的标题或说明里是代码调用链 / 方法签名：技术依据写进 detail，给人看的写人话` }); }
+    // 把内容推给说明 / 原文的步骤：步骤本身什么都没说（实测转换脚本生成的「照路径原文在界面上操作（见说明）」，说明里是一段英文调用链）
+    else if (DEFER_TEXT.test(t)) steps.push({ at: id, level: 'missing', msg: `「${t.slice(0, 30)}${t.length > 30 ? '…' : ''}」把要做的事推给了说明 / 原文：先 acceptkit consult ${c.case} --node ${id} 读代码找真实入口，再 clarify --node ${id} --op "进入「…」页，点击「…」" 写成人话；能复用的做法挂操作（--op-id）` });
+    // 步骤或说明里是代码调用链、方法签名：那是技术依据，不是人照着做的步骤
+    else if (CODE_TEXT.test(t) || CODE_TEXT.test(String(n.note || ''))) steps.push({ at: id, level: 'missing', msg: `${id} 的${CODE_TEXT.test(t) ? '步骤' : '说明'}里是代码调用链 / 方法签名：读懂它（acceptkit consult ${c.case} --node ${id}）后，步骤和说明写人话（在哪一页点什么、为什么），代码依据写进 detail` });
     else if (STRUCT_IN_TEXT.test(t)) steps.push({ at: id, level: 'missing', msg: `「${t.slice(0, 30)}…」里塞着一段 JSON：人话写进这一步（做什么），要填的值写进 params，命令进操作集（--to-op），判据写进预期（see / say），解释写进 note` });
     else if (!viaOp && RAW_COMMAND.test(t)) steps.push({ at: id, level: 'vague', msg: `「${t.slice(0, 30)}${t.length > 30 ? '…' : ''}」里写着命令：命令是机器做法，进操作集（clarify --node ${id} --to-op <操作名> --human "打开「…」页"），步骤只写人话` });
     else if (emptySlots(n) || !t.trim()) steps.push({ at: id, level: 'missing', msg: `「${t.slice(0, 30)}${t.length > 30 ? '…' : ''}」里有没填的值（空字符串 / 空参数）：这一步其实什么都没输入` });

@@ -7,9 +7,12 @@
 //       → 每个运行内 device_needed → step_todo → expect_todo → rejected → review_due → report_due
 //       → run_needed → stalled
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { readJSONCached } from './json-cache.mjs';
+import { isOwnerFinding } from './finding-quality.mjs';
 import { join } from 'node:path';
-import { surfacesOfCase, loadPlan, planCases, approvedCases, planDelta, checkPlan, readBlockers, returnedPending, caseEdits } from './plan-gate.mjs';
-import { loadDemands } from './demand-registry.mjs';
+import { surfacesOfCase, loadPlan, planCases, approvedCases, planDelta, checkPlan, readBlockers, returnedPending, caseEdits, caseFingerprints, inheritAnswers } from './plan-gate.mjs';
+import { loadDemands, isDemandActive } from './demand-registry.mjs';
+import { worktreePeersOf } from './demand-identity.mjs';
 import { loadOps, doableOn } from './ops.mjs';
 import { loadRounds, repoSnapshot, demandRecords, resolveState, noShotHolders, shotInRound } from './rounds.mjs';
 import { reviewItems, isImage, appShotsIn, assertionGaps, nonUiRead, staticOnlyRun } from './evidence-gate.mjs';
@@ -19,13 +22,18 @@ import { normalizePlatforms, RUNTIME_PLATFORMS } from './platform.mjs';
 import { readConfig } from './project.mjs';
 import { claimWordsOf } from './claims.mjs';
 import * as C from './cards.mjs';
+import { preDue, formatContamination } from './pre-check.mjs';
+import { caseEnvProfile, switchCost, currentDeviceEnv, planBatches } from './env-schedule.mjs';
+import { setProjectJargon } from './jargon.mjs';
 import { loadCache, journalOf } from './replay.mjs';
 import { caseInputs } from './input-source.mjs';
 import { loadConfigSets } from './configsets.mjs';
 import { nonRealSteps, loadProposals } from './trigger-consult.mjs';
 import { loadAsks } from './ask-gate.mjs';
 import * as CR from './case-review.mjs';
-import { latestReviewItems, getMeta } from './store/db.mjs';
+import * as SCOPE from './scope.mjs';
+import * as RK from './research-knowledge.mjs';
+import { latestReviewItems, getMeta, setMeta } from './store/db.mjs';
 import * as ANDROID from '../adapters/android/device.mjs';
 import { smokeSpec, smokeState, smokeCaseId } from './smoke.mjs';
 
@@ -36,6 +44,8 @@ const DEVICE_PLATFORMS = new Set(['ios', 'android']);
 const DONE = new Set(['pass', 'fail', 'na', 'skip']);
 
 const readJSON = f => { try { return JSON.parse(readFileSync(f, 'utf8')); } catch { return null; } };
+// 运行结果按 mtime 缓存：看板逐个需求算卡片，每次都扫全部运行（见 json-cache.mjs）
+const readRun = readJSONCached;
 
 // 文字里引着 owner 的原话：「owner MM-DD：…」「owner YYYY-MM-DD 说：…」「owner 原话：…」（例：「owner 1-2：先跳过这组」）。返回那一小段，没有就 null。
 // 只认「owner + 日期/原话 + 冒号」这种引述，单提一句 owner（「归 owner 定」「问 owner」）不算答复
@@ -76,7 +86,8 @@ function defaultPlanErrors(root, plan) {
 
 // finding 是否在等 owner 拍板 —— 与看板 findingStatus 的「待 owner 定」同口径：
 // 已定、执行者已收口、decide 写明执行者自决的，都不算。
-const awaitingOwner = f => !f.decided_by && !f.settled && !/^执行者|自决|执行者按/.test(String(f.decide || ''));
+const undecided = f => !f.decided_by && !f.settled && !/^执行者|自决|执行者按/.test(String(f.decide || ''));
+const awaitingOwner = f => undecided(f) && isOwnerFinding(f);
 
 // 轮次漂移：与 engine roundCodeDrift 同一判据，但只读 —— 没有轮次文件就当没配被测仓
 function roundDrift(root, D) {
@@ -98,7 +109,7 @@ function latestRuns(root, D) {
   if (!existsSync(dir)) return [];
   const byCase = new Map();
   for (const d of readdirSync(dir)) {
-    const r = readJSON(join(dir, d, 'result.json'));
+    const r = readRun(join(dir, d, 'result.json'));
     if (!r || r.superseded_by) continue;
     if ((r.demand?.id || r.demand) !== D) continue;
     const prev = byCase.get(r.case);
@@ -113,7 +124,7 @@ function latestRuns(root, D) {
 // 看板上显示「待测」，执行者 pull 状态时却一张卡片都没有。
 function untested(root, D, plan) {
   const dir = join(root, 'runs');
-  const all = (existsSync(dir) ? readdirSync(dir) : []).map(d => ({ id: d, dir: join(dir, d), r: readJSON(join(dir, d, 'result.json')) }))
+  const all = (existsSync(dir) ? readdirSync(dir) : []).map(d => ({ id: d, dir: join(dir, d), r: readRun(join(dir, d, 'result.json')) }))
     .filter(x => x.r && (x.r.demand?.id || x.r.demand) === D);
   const out = new Map(), keys = [];
   for (const n of new Set([...planCases(plan), ...all.map(x => x.r.case)])) {
@@ -128,7 +139,7 @@ function untested(root, D, plan) {
   const carried = new Map();
   const state = resolveState(rf, rf.rounds.length - 1, recs, keys);
   // 有效截图规则：受规则管（端上平台、不是迁移来的）却一张 app 画面都没有的运行
-  const bare = (id, rd) => { const r = byId.get(id); return !!r && RUNTIME_PLATFORMS.includes(r.platform || r.device?.platform) && !r.demand?.migrated && !staticOnlyRun(root, r) && !appShotsIn(join(dir, id)).some(shotInRound(rf, rd)); };
+  const bare = (id, rd) => { const r = byId.get(id); return !!r && RUNTIME_PLATFORMS.includes(r.platform || r.device?.platform) && !r.demand?.migrated && !staticOnlyRun(root, r) && !shotsIn(join(dir, id)).some(shotInRound(rf, rd)); };
   const noShot = noShotHolders(state, bare);
   for (const [k, v] of state) {
     const i = k.indexOf('::'), n = k.slice(0, i);
@@ -145,6 +156,17 @@ export const carriedExpects = (root, D, caseName) => untested(root, D, null).car
 /** 一个运行里的卡片（device_needed → step_todo → expect_todo → rejected → review_due → report_due）+ 是否停滞。
  *  carried：这条用例里结论继承自更早一轮的断言 id（untested 的 carried） */
 function deviceDrift(r) {
+  // 看板逐个需求、逐个运行都问一次 adb（一次 ~50ms，几百个运行就是几秒）：同一台设备的结论记 3 秒。
+  // 卡片是提示，真动设备时 engine 会再核，3 秒的旧结论不会让人动错设备
+  const mk = (r.device?.key || '') + ':' + (r.device?.boot_id || '');
+  const hit = driftMemo.get(mk);
+  if (hit && Date.now() - hit.at < 3000) return hit.v;
+  const v = deviceDriftRaw(r);
+  driftMemo.set(mk, { v, at: Date.now() });
+  return v;
+}
+const driftMemo = new Map();
+function deviceDriftRaw(r) {
   const key = r.device?.key;
   if (!key || !r.device.boot_id || !/^avd:/.test(key)) return null;
   try {
@@ -217,7 +239,7 @@ function runCards(root, cfg, D, { id, dir, r }, blockers, allBlockers, carried =
   for (const e of todo) out.push(C.expectTodoCard(id, e, answered.get(e.id) || null));
   // 记了结论、证据不全：同一份判据（assertionGaps）—— 报告列缺口、看板不算通过、这里让执行者先补齐再送盲审
   //（整轮一张 app 画面都没有的，走下面的 shot_missing 开新运行，不在这里重复报）
-  const AG = RUNTIME_PLATFORMS.includes(platform) && !r.demand?.migrated && !staticOnlyRun(root, r) && !appShotsIn(dir).length ? {} : assertionGaps(dir, r, { expects: exps, ops: loadOps(root), words: claimWordsOf(cfg) });
+  const AG = RUNTIME_PLATFORMS.includes(platform) && !r.demand?.migrated && !staticOnlyRun(root, r) && !shotsIn(dir).length ? {} : assertionGaps(dir, r, { expects: exps, ops: loadOps(root), words: claimWordsOf(cfg) });
   const gapIds = exps.map(e => e.id).filter(x => AG[x]);
   if (gapIds.length) {
     // 缺截图的断言若读法本身不是界面通道，重跑 observe 也补不上：卡片要指出该换配方，而不是让执行者空转
@@ -237,13 +259,17 @@ function runCards(root, cfg, D, { id, dir, r }, blockers, allBlockers, carried =
   // 有效截图规则的旧账：规则加上之前记的结论，这个运行里一张 app 画面都没有。事后补截的图证明不了当时，所以要开新运行重测
   //（规则定下之前迁移进来的运行不追溯，与 record / report 的 legacyRun 同口径）
   const concluded = exps.filter(e => ['pass', 'fail'].includes(results[e.id]?.status)).length;
-  const noShot = concluded && RUNTIME_PLATFORMS.includes(platform) && !r.demand?.migrated && !staticOnlyRun(root, r) && !appShotsIn(dir).length;
+  const noShot = concluded && RUNTIME_PLATFORMS.includes(platform) && !r.demand?.migrated && !staticOnlyRun(root, r) && !shotsIn(dir).length;
   if (!noShot && !gapIds.length && !left && !rejected.length && !pending.length && !unreported && !unlogged.length) {
     // 报告写完后 run.md 比 result.json 新；之后又有记录改动，就要重出
     const md = join(dir, 'run.md'), res = join(dir, 'result.json');
     const fresh = existsSync(md) && statSync(md).mtimeMs >= statSync(res).mtimeMs;
     if (!fresh) out.push(C.reportDueCard(id));
   }
+  // 渐进升级：显式标了「暂时没写机判配方（no_recipe_yet）」且用例里还没挂 observe 的手记通过项，
+  // 不挡 report_due，在出报告后派生升级卡，推动把高频手记沉淀为可复用的 observe 机判配方。
+  const upgradeIds = exps.filter(e => results[e.id]?.status === 'pass' && results[e.id]?.why_manual === 'no_recipe_yet' && !results[e.id]?.observed && !e.observe).map(e => e.id);
+  if (upgradeIds.length) out.push(C.observeUpgradeCard(D, id, r.case, upgradeIds));
   const idleH = (Date.now() - lastTouched(dir)) / 3600e3;
   return { cards: out, attention, stalled: left && idleH >= STALL_HOURS ? Math.floor(idleH) : 0 };
 }
@@ -253,15 +279,56 @@ function runCards(root, cfg, D, { id, dir, r }, blockers, allBlockers, carried =
  * opts.planErrors(plan) → string[]：评审单硬错（engine 传入完整的自检；不传用结构 + 操作库检查）。
  * 需求不存在（既没登记也没有评审单）→ 抛错，消息是一句能照着改的话。
  */
+// 一次 nextCards 里同一个运行目录的截图只扫一遍：按轮次、按卡片各问一次，原来每次都递归读目录（看板冷起 8s+）。
+// 只在这一次调用内有效 —— 调用之间截图会变（record 闸要看到刚截的图）
+let shotMemo = null;
+const shotsIn = d => {
+  if (!shotMemo) return appShotsIn(d);
+  if (!shotMemo.has(d)) shotMemo.set(d, appShotsIn(d));
+  return shotMemo.get(d);
+};
 export function nextCards(root, D, opts = {}) {
+  const outer = !shotMemo;
+  if (outer) shotMemo = new Map();
+  try { return nextCardsInner(root, D, opts); } finally { if (outer) shotMemo = null; }
+}
+function nextCardsInner(root, D, opts) {
+  const demandsMap = loadDemands(root);
+  const dMeta = demandsMap.get(D);
+  // 已结案 / 已被接替 / 已取消的需求进入终态，不再吐待办卡片
+  if (dMeta && !isDemandActive(dMeta)) return [];
   const plan = loadPlan(root, D);
-  if (!plan && !loadDemands(root).has(D)) {
-    const known = [...loadDemands(root).keys()];
+  if (!plan && !dMeta) {
+    const known = [...demandsMap.keys()];
     throw new Error(`没有需求 ${D}：先 acceptkit plan new ${D} --title "…"${known.length ? `（现有：${known.slice(0, 12).join(' ')}）` : ''}`);
   }
   if (!plan) return [C.planMissingCard(D)];
   const cfg = (() => { try { return readConfig(root); } catch { return {}; } })();
+  setProjectJargon(cfg.quality?.jargon);   // finding / 阻塞问题的人话检查也认项目登记的行话
   const attention = [], draft = [], own = [], rest = [], stalled = [];
+
+  // 1) 显式接替旧需求（--supersedes），或 2) 同 worktree/外部标识下存在更早且仍活跃的旧需求（如历史分裂单）：
+  // 统一由当前较新需求的执行者先做覆盖对账（handover_due）；零缩水时工具自动收口旧需求不打扰 owner，
+  // 只有执行者标了 dropped（实质缩范围）且尚未经 owner 确认的用例，才生成 attention 卡片只问差异。
+  const peerOlderIds = worktreePeersOf(root, D, { demandsMap }).filter(p => p.relation === 'older').map(p => p.id);
+  const explicitOld = plan.supersedes || dMeta?.supersedes || null;
+  const reconcileFrom = [...new Set([...(explicitOld ? [explicitOld] : []), ...peerOlderIds])];
+  const curCases = planCases(plan);
+  for (const oldD of reconcileFrom) {
+    const oldMeta = demandsMap.get(oldD);
+    const oldPlan = loadPlan(root, oldD);
+    const isAutoPeer = peerOlderIds.includes(oldD) && isDemandActive(oldMeta);
+    const hoList = oldMeta?.handover || [];
+    const hoByCase = new Map(hoList.map(x => [x.case, x]));
+    const oldActiveCases = oldPlan ? [...planCases(oldPlan)].filter(name => !curCases.has(name) && !caseOf(root, name)?.retired) : [];
+    const pendingHandover = oldActiveCases.filter(name => !hoByCase.has(name));
+    const unconfirmedDrops = oldActiveCases
+      .map(name => hoByCase.get(name))
+      .filter(h => h && h.action === 'dropped' && !h.approved_by);
+    if (pendingHandover.length) own.push(C.handoverDueCard(D, oldD, pendingHandover, { autoPeer: isAutoPeer }));
+    else if (unconfirmedDrops.length) attention.push(C.handoverDropAttentionCard(D, oldD, unconfirmedDrops));
+    else if (isAutoPeer) own.push(C.handoverDueCard(D, oldD, [], { autoPeer: true }));
+  }
 
   const errs = opts.planErrors ? opts.planErrors(plan) : defaultPlanErrors(root, plan);
   const approved = approvedCases(plan);
@@ -281,13 +348,30 @@ export function nextCards(root, D, opts = {}) {
     attention.push(C.planApprovalCard(D, plan, delta, approved.size, via, trig));
   }
 
+  // 有代码改动：先研究改动；研究里的删段切点，五问逐题答完（答案由 plan check 对账）
+  if (!plan.code?.none && SCOPE.codeArgs(plan.code)) { const sc = SCOPE.loadScope(root, D);
+    if (!sc) own.push(C.scopeDueCard(D, plan.code, SCOPE.codeArgs(plan.code)));
+    else { const due = sc.items.filter(i => i.change === 'cut' && !sc.skipped?.[i.id]).map(i => ({ id: i.id, where: `${i.file.split('/').pop()}#${i.symbol}`,
+        miss: SCOPE.CUT_QUESTIONS.map((_, k) => k + 1).filter(q => { const x = sc.audit?.[i.id]?.[q]; return !x || (x.ok && !x.evidence); }),
+        callers: [...new Set(sc.graph.filter(g => g.to === i.id && g.kind === 'prod').map(g => `${g.file.split('/').pop()}#${g.caller}`))].slice(0, 3).join('，') })).filter(i => i.miss.length);
+      if (due.length) own.push(C.scopeAuditCard(D, due, SCOPE.CUT_QUESTIONS));
+      const srcs = RK.knowledgeSources(root), unread = RK.unconsulted(srcs, sc);
+      if (unread.length) own.push(C.scopeKnowledgeCard(D, unread));
+      const ch = SCOPE.chainItems(sc).filter(i => !sc.chain?.[i.id]).map(i => ({ id: i.id, where: `${i.file.split('/').pop()}#${i.symbol}`, callers: SCOPE.liveCallers(sc, i).length,
+        up: (sc.upchains?.[i.id]?.paths || []).map(p => p.join(' ← ')) }));
+      if (ch.length) own.push(C.scopeChainCard(D, ch, SCOPE.STABILITY_CRITERIA, srcs.length > 0)); } }
   // 批准后改了判法 / 验的范围、还没记下的用例：执行者自己的活（写为什么改），不找 owner
-  { const due = caseEdits(root, join(root, 'cases'), plan).filter(x => x.tier === 'judge' || x.tier === 'scope');
+  // 判成不可执行这一处改动不用执行者另记：移出还是保留由 owner 在 unexecutable 卡片上定（plan unexec），那就是记录
+  const ownerScoped = x => !!(caseOf(root, x.case)?.unexecutable || plan.unexec?.[x.case]);
+  { const due = caseEdits(root, join(root, 'cases'), plan)
+      .map(x => ownerScoped(x) ? { ...x, changes: (x.changes || []).filter(c => !/^判成不可执行/.test(c.what || '')) } : x)
+      .filter(x => (x.tier === 'judge' || x.tier === 'scope') && (!ownerScoped(x) || x.changes.length));
     if (due.length) own.push(C.caseEditDueCard(D, due)); }
   // 用例评审（docs/case-review.md）：没盲审 / 过期 / 只有自评 / 低于门槛的 → 执行者打包交盲审、照 fix 改；跑过后还是 2 分的（能照着做、照着看得出）→ 照这次执行实际做的补到 3
   // 这里不搜被测代码（界面字状态不进指纹），上限由 run / plan 的门槛现算
-  if (getMeta(root, 'review_gate_since')) { const ops = loadOps(root), sets = loadConfigSets(root), due = [], rerun = [];
-    for (const name of planCases(plan)) { const c = caseOf(root, name); if (!c || c.kind === 'smoke') continue;
+  let reviewDue = [];
+  if (getMeta(root, 'review_gate_since')) { const ops = loadOps(root), sets = loadConfigSets(root), due = reviewDue, rerun = [];
+    for (const name of planCases(plan)) { const c = caseOf(root, name); if (!c || c.kind === 'smoke' || c.retired) continue;
       const ctx = { ops, sets, platform: CR.reviewPlatform(c), inputs: new Map(caseInputs(c, ops, sets).map(x => [x.id, x.from])),
         surfaces: surfacesOfCase(root, name) };
       const runs = latestRuns(root, D).filter(x => x.r.case === name), last = runs.at(-1);
@@ -300,6 +384,16 @@ export function nextCards(root, D, opts = {}) {
     }
     if (due.length) own.push(C.caseReviewCard(D, due));
     if (rerun.length) own.push(C.caseRereviewCard(D, rerun)); }
+  // 批准卡口（engine planAssessGate → reviewGate）还要每条用例盲审过、逐节点走查过且走查后没再改。
+  // 这里同口径先算：批不了就不把「批准」交给 owner，先变成执行者的活 —— 否则 owner 在看板上点了「同意」才被拒（12-01 实测：走查后又改过）
+  { const ap = attention.findIndex(c => c.subject === 'plan_approval');
+    if (ap >= 0 && getMeta(root, 'review_gate_since')) {
+      const unwalked = [...planCases(plan)].filter(n => { const c = caseOf(root, n); if (!c || c.kind === 'smoke') return false;
+        let rec = null; try { rec = JSON.parse(getMeta(root, `walk:${n}`) || 'null'); } catch { /* 坏记录当没走查 */ }
+        return !rec || rec.fp !== caseFingerprints(join(root, 'cases'), null, [n])[n]; });
+      const why = [...reviewDue.map(d => `用例 ${d.case} 盲审没过（${d.items.length} 项），不能批准：照 case_review_due 卡片打包盲审、改到过`),
+        ...unwalked.map(n => `用例 ${n} 还没逐节点走查或走查后又改过，不能批准：acceptkit assess --walk --case ${n} 逐个节点看，改完 acceptkit assess --walk-done ${n} --by <你> --seen <全部节点和预期 id> --notes "…"`)];
+      if (why.length) { attention.splice(ap, 1); draft.push(C.planDraftCard(D, plan, why)); } } }
   // 用例评审时就查触发方式：不是真实触发的步骤（注入 / 说不清）→ 执行者 consult 读代码、提建议；测法建议等 owner 定；他同意了还没改的 → 执行者去改
   { const ops = loadOps(root), props = loadProposals(root), items = [];
     for (const name of planCases(plan)) { const c = caseOf(root, name); if (!c || ['probe', 'smoke'].includes(c.kind)) continue;
@@ -312,15 +406,39 @@ export function nextCards(root, D, opts = {}) {
       const adopted = props.filter(p => p.case === name && p.status === 'adopted' && nonRealSteps(c, ops).some(s => s.id === p.node));
       if (adopted.length) own.push(C.triggerAdoptedCard(D, adopted));
     }
-    for (const p of props.filter(p => p.status === 'proposed' && (p.demand === D || (!p.demand && planCases(plan).has(p.case))))) attention.push(C.triggerProposalCard(D, p));
+    { const due = props.filter(p => p.status === 'proposed' && (p.demand === D || (!p.demand && planCases(plan).has(p.case)))); if (due.length) own.push(C.proposalDueCard(D, due)); }
     if (items.length) own.push(C.triggerConsultCard(D, items)); }
   // 提问台账：待答的合成一张卡
   { const open = loadAsks(root, D).filter(x => x.status === 'open'); if (open.length) attention.push(C.asksCard(D, open)); }
+  // 判了不可执行的用例：执行者自己定补齐 / 替代退役 / 移出（用例归执行者管，不问 owner），定了保留的去补齐。
+  // 判定晚于处理记录 = 补不了又判了一次，再定。没处理完的这段时间不派它的运行卡（跑不了，派了 wait 会被叫醒空转）
+  const unexec = new Set();
+  for (const name of planCases(plan)) {
+    const c = caseOf(root, name); if (!c || c.retired) continue;
+    const raw = c.unexecutable; if (!raw) continue;
+    unexec.add(name);
+    const ux = typeof raw === 'object' ? raw : { why: String(raw) }, d = plan.unexec?.[name];
+    if (!d || (ux.at && d.at < ux.at)) own.push(C.unexecDueCard(D, name, c.title || name, ux));
+    else if (d.choice === 'keep') own.push(C.unexecFixCard(D, name, ux, d));
+  }
+  // owner 答过的（看板上点的、聊天里记的）finding / 提问：执行者照答复做、plan follow 记下做了什么。
+  // 只管这个功能上线之后答的（followup_since 第一次算卡片时记下），以前答过的不翻旧账
+  { let since = getMeta(root, 'followup_since');
+    if (!since) { since = new Date().toISOString(); try { setMeta(root, 'followup_since', since); } catch { /* 库只读：这次按现在算 */ } }
+    const items = [
+      ...(plan.findings || []).filter(f => f.decided_by && !f.followed && (f.decided_at || '') >= since)
+        .map(f => ({ id: f.id, what: f.what || f.decide || '', option: f.decision_option?.label || null, quote: f.decision || '' })),
+      ...loadAsks(root, D).filter(x => x.status === 'answered' && !x.followed && (x.answer?.at || '') >= since)
+        .map(x => ({ id: x.id, what: x.question || '', option: x.answer.option ? (x.options || [])[Number(x.answer.option) - 1] || x.answer.option : null, quote: x.answer.quote || '' })),
+    ];
+    if (items.length) own.push(C.ownerAnsweredCard(D, items)); }
   // 写得 owner 定不了的不算「等你定」，是执行者的待办（与看板同口径）
   for (const f of (plan.findings || []).filter(awaitingOwner)) {
     const bad = findingProblems(f);
     if (bad.length) own.push(C.findingUnclearCard(D, f, bad)); else attention.push(C.findingCard(D, f));
   }
+  // 用例 / 环境问题：执行者自己修、自己收口
+  for (const f of (plan.findings || []).filter(f => undecided(f) && !isOwnerFinding(f))) own.push(C.findingOwnCard(D, f));
 
   const runs0 = latestRuns(root, D);
   // 挂错需求的运行：用例不在本需求的评审单里、不是调查型、出处也不是本需求（典型：--skip-plan-gate 开在了别的需求名下）。
@@ -333,7 +451,7 @@ export function nextCards(root, D, opts = {}) {
   const runs = runs0.filter(x => !misfiled.has(x.id));
   const statusNow = new Map(runs.map(x => [x.r.case, x.r]));
   // 阻塞项按它所在运行里那条断言现在的状态分流：还是 blocked 才可能要问人
-  const allBlockers = readBlockers(root, D);
+  const allBlockers = inheritAnswers(readBlockers(root, D));
   const blockers = allBlockers.filter(b => !b.resolved);
   // 只有自己的能力缺口（capability，且解锁条件没指向一条 finding）不用问人：与 blockers --raise 的分栏同口径
   const ownCap = b => b.kind === 'capability' && !/finding\s*\*{0,2}F\d+/i.test(b.unlock || '');
@@ -343,7 +461,7 @@ export function nextCards(root, D, opts = {}) {
     if (misCase.has(b.case)) continue;   // 挂错需求的运行上的阻塞随「改挂」卡走
     const newer = statusNow.get(b.case);
     if (newer && newer.run !== b.run) continue;   // 这条用例已经重跑：以新运行里的阻塞为准，旧运行不再出报告
-    const st = readJSON(join(root, 'runs', b.run, 'result.json'))?.results?.[b.expect]?.status || 'blocked';
+    const st = readRun(join(root, 'runs', b.run, 'result.json'))?.results?.[b.expect]?.status || 'blocked';
     if (st !== 'blocked') {
       // 后来有了结论：没提过的要关掉（否则 report 拒出）；已提过的不再打扰人
       if (!b.reported && st !== 'todo') own.push(C.blockerStaleCard(D, b, st));
@@ -380,10 +498,22 @@ export function nextCards(root, D, opts = {}) {
   const drift = roundDrift(root, D);
   if (drift) rest.push(C.roundStaleCard(D, drift.last, drift.moved));
 
-  // 运行按评审单里的用例顺序，评审单外的（调查型）排后面
+  // 运行按环境亲和度 + 评审单顺序排：贴合当前设备已核对环境的活跃运行先跑，减少来回切环境；无环境差异时严格保持评审单顺序
   const order = [...planCases(plan)];
+  const cfgSets = loadConfigSets(root);
+  const currentEnv = currentDeviceEnv(root, D, cfgSets, cfg);
   const { todo: untestedBy, carried, noShot, caseOfRun } = untested(root, D, plan);
-  runs.sort((a, b) => ((order.indexOf(a.r.case) + 1) || 1e9) - ((order.indexOf(b.r.case) + 1) || 1e9) || a.id.localeCompare(b.id));
+  const runAffinity = new Map();
+  if (currentEnv && runs.length > 1) {
+    for (const x of runs) {
+      const c = caseOf(root, x.r.case_ref || x.r.case);
+      runAffinity.set(x.id, c ? switchCost(currentEnv, caseEnvProfile(c, cfgSets, cfg), cfg).cost : 1e9);
+    }
+  }
+  const hasAffinityDiff = runAffinity.size > 1 && new Set(runAffinity.values()).size > 1;
+  runs.sort((a, b) => (hasAffinityDiff ? (runAffinity.get(a.id) - runAffinity.get(b.id)) : 0)
+    || ((order.indexOf(a.r.case) + 1) || 1e9) - ((order.indexOf(b.r.case) + 1) || 1e9)
+    || a.id.localeCompare(b.id));
   for (const x of runs) {
     const rc = runCards(root, cfg, D, x, blockers, allBlockers, carried.get(x.r.case));
     attention.push(...rc.attention);
@@ -394,18 +524,38 @@ export function nextCards(root, D, opts = {}) {
   for (const [run, ks] of noShot) if (!misfiled.has(run)) rest.push(C.shotMissingCard(D, run, caseOfRun(run), ks.map(k => k.slice(k.indexOf('::') + 2))));
 
   // 还没测上、最新运行里也不开着的断言（开着的上面已出 expect_todo / 阻塞卡片）：要开新运行。先把已开的跑完，再开新的。
+  // 按环境批次排序（非破坏性优先、与当前设备环境一致优先、最小化切换代价），单一环境时严格保持评审单顺序。
   // 没批的用例开不了（调查型除外），挂到批准 / 草稿卡片上 —— 问的人要知道批了才能接着测哪些。
   // 按用例判：评审单修订后只有新加的那几条没批，已批过的照常出 run_needed（与 gateRun 同口径）。
   const surfaceOf = name => (plan.surfaces || []).find(s => [...(s.reuse || []), ...(s.new || [])].includes(name))?.id;
   const inPlan = new Set(order);
   const held = [];
+  const pendingRunEntries = [];
   for (const [name, es] of untestedBy) {
     if (misCase.has(name)) continue;   // 挂错需求的用例：本需求下开不了跑，由「改挂」卡处理
     const cur = statusNow.get(name);
     const left = es && es.filter(e => DONE.has(cur?.results?.[e.id]?.status || 'todo') || !cur);
     if (es && !left.length) continue;
-    const probe = (caseOf(root, name)?.kind || 'acceptance') === 'probe';
-    const card = C.runNeededCard(D, name, !!es, surfaceOf(name), left || [], !!cur);
+    const c = caseOf(root, name);
+    pendingRunEntries.push({ name, es, cur, left: left || [], c });
+  }
+  const batchPlan = planBatches(
+    pendingRunEntries.map(e => e.c || { case: e.name }),
+    { cfgSets, cfg, currentEnv, planOrder: order },
+  );
+  const batchOrder = new Map(batchPlan.orderedCases.map((n, i) => [n, i]));
+  pendingRunEntries.sort((a, b) => (batchOrder.get(a.name) ?? 1e9) - (batchOrder.get(b.name) ?? 1e9));
+  const multiBatch = batchPlan.batches.length > 1;
+  for (const { name, es, cur, left, c } of pendingRunEntries) {
+    const probe = (c?.kind || 'acceptance') === 'probe';
+    const bi = multiBatch ? batchPlan.batchByCase.get(name) : null;
+    const envBatch = bi ? {
+      id: bi.batch.id, label: bi.batch.label, size: bi.batch.size, index: bi.index,
+      total_batches: batchPlan.batches.length,
+      switch_cost: bi.batch.switch_from_prev.cost,
+      switch_diff: bi.batch.switch_from_prev.diff,
+    } : null;
+    const card = C.runNeededCard(D, name, !!es, surfaceOf(name), left, !!cur, envBatch);
     if (probe || approved.has(name) || (plan.approved_at && !inPlan.has(name))) rest.push(card); else held.push(card);
   }
   const gate = held.length && [...attention, ...draft].find(c => c.subject === 'plan_approval' || c.kind === 'plan_draft');
@@ -427,7 +577,36 @@ export function nextCards(root, D, opts = {}) {
       if (card) rest.unshift(Object.assign(card, blocked.length ? { held: blocked.map(c => ({ case: c.case, expects: c.expects || [] })), detail: [...(card.detail || []), `冒烟过了才开跑：${blocked.length} 条用例（${blocked.map(c => c.case).slice(0, 6).join('、')}${blocked.length > 6 ? ' 等' : ''}）`] } : {}));
     }
   }
-  return [...attention, ...draft, ...own, ...rest, ...stalled];
+  // 前提与环境没核完的运行：先核前提/环境（acceptkit pre），它的断言卡先不派 —— 派了 observe / record 也会被拒。
+  // 分支感知：多臂用例里，如果当前已核对好的环境已经满足其中一支的断言，就先把那一支放行跑完，只暂缓需要切环境的另一支。
+  { const roleOf = (c, id) => { let role = null; walk(c.tree, n => { for (const e of n.expect || []) if (e.id === id) role = e.role || null; }); return role; };
+    for (const x of runs) {
+      const todo = [...own, ...rest].filter(k => k.kind === 'expect_todo' && k.run === x.id); if (!todo.length) continue;
+      const c = caseOf(root, x.r.case_ref || x.r.case); if (!c) continue;
+      const rdir = join(root, 'runs', x.id);
+      const nonPre = todo.filter(k => roleOf(c, k.expect) !== 'precondition');
+      if (!nonPre.length) continue;
+      const ready = [], blockedByPre = [];
+      for (const k of nonPre) {
+        const d = preDue(rdir, x.r, c, { cfg, cfgSets, currentEnv, expectId: k.expect });
+        if (!d.length) ready.push(k); else blockedByPre.push(k);
+      }
+      if (!blockedByPre.length) continue;
+      // 移除尚未满足前提/环境的断言卡；若同一运行里已有另一支满足前提的断言，先放行它们跑完，不再发互斥的 pre_due
+      const blockedSet = new Set(blockedByPre);
+      for (const arr of [own, rest]) for (const k of [...arr]) if (blockedSet.has(k)) arr.splice(arr.indexOf(k), 1);
+      if (ready.length) continue;
+      const due = preDue(rdir, x.r, c, { cfg, cfgSets, currentEnv });
+      if (!due.length) continue;
+      // 核过、不成立、还在时效里，断言也都记了 blocked：是在等外部条件，不出卡 —— 过了时效/设备改动过会变 stale 再派一次核对
+      if (due.every(d => d.why === 'failed') && blockedByPre.every(k => (x.r.results?.[k.expect]?.status || 'todo') === 'blocked')) continue;
+      const contam = [...new Set(due.map(d => d.contaminated_by && formatContamination(d.contaminated_by)).filter(Boolean))];
+      own.push(C.preDueCard(x.id, due, blockedByPre.map(k => k.expect), contam));
+    } }
+  // 不可执行的用例：它的运行卡（开跑、待测、待截图……）先不派，等 owner 定了、执行者补齐再说
+  const unexecRuns = new Set(runs0.filter(x => unexec.has(x.r.case)).map(x => x.id));
+  const live = c => !(c.run && unexecRuns.has(c.run)) && !(c.kind === 'run_needed' && unexec.has(c.case));
+  return [...attention, ...draft, ...own.filter(live), ...rest.filter(live), ...stalled.filter(live)];
 }
 
 // ── 每条用例走到哪一步 ──────────────────────────────────────────────
@@ -447,7 +626,7 @@ export function caseStages(root, cards) {
   const caseFor = c => {
     if (c.case) return c.case;
     if (!c.run) return null;
-    if (!caseOfRun.has(c.run)) caseOfRun.set(c.run, readJSON(join(root, 'runs', c.run, 'result.json'))?.case || null);
+    if (!caseOfRun.has(c.run)) caseOfRun.set(c.run, readRun(join(root, 'runs', c.run, 'result.json'))?.case || null);
     return caseOfRun.get(c.run);
   };
   const rank = s => STAGES.findIndex(([k]) => k === s);

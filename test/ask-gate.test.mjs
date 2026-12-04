@@ -54,8 +54,45 @@ test('ask 命令：放行的要能拍板；拿到编号；待答汇总成一张�
 });
 
 test('回复里在等 owner、没带编号：认得出', () => {
-  assert.ok(WAIT_OWNER.test('KM 账号要不要我登录？等你确认'));
+  assert.ok(WAIT_OWNER.test('访客 账号要不要我登录？等你确认'));
   assert.ok(!HAS_ASK_ID.test('等你确认'));
   assert.ok(HAS_ASK_ID.test('待答 1 条（Q1）'));
   assert.ok(!WAIT_OWNER.test('已完成 3 条，继续跑下一条'));
+});
+
+test('L1 宿主知识包的 #executor-owns 规则与 record blocked 自解闸门生效', () => {
+  const base = mkdtempSync(join(tmpdir(), 'acceptkit-host-ask-'));
+  const hostDir = join(base, 'hosts', 'demo-host');
+  const dir = join(base, 'projects', 'p1');
+  for (const d of ['knowledge']) mkdirSync(join(hostDir, d), { recursive: true });
+  for (const d of ['cases', 'runs/r1', 'state/plans', 'knowledge', 'ops']) mkdirSync(join(dir, d), { recursive: true });
+  writeFileSync(join(hostDir, 'host.json'), JSON.stringify({ id: 'demo-host', title: 'Demo Host' }));
+  writeFileSync(join(hostDir, 'knowledge', 'notes.md'), '# 登录\n\n- 登录遇到频控限流（访问太频繁）由执行者自己按限流放行操作处理，不问 owner #executor-owns\n');
+  writeFileSync(join(dir, 'acceptkit.project.json'), JSON.stringify({ name: 'p1', useHosts: [hostDir], gate: { allow: [] } }));
+  writeFileSync(join(dir, 'cases', 'c1.case.json'), JSON.stringify({ case: 'c1', title: '登录测试', platform: 'ios', tree: [{ op: '登录', expect: [{ id: 'A1', assert: '登录成功' }] }] }));
+  writeFileSync(join(dir, 'runs', 'r1', 'result.json'), JSON.stringify({ case: 'c1', run: 'r1', platform: 'ios', demand: { id: 'D1' }, case_ref: 'cases/c1.case.json', results: {} }));
+
+  // L1 宿主规则能被 askCheck 命中
+  const rHost = askCheck(dir, 'D1', '测试号登录触发频控限流，提示访问太频繁，要不要等明天重试？');
+  assert.equal(rHost.ok, false);
+  assert.equal(rHost.why, 'project_rule');
+  assert.match(rHost.ref, /\[host:demo-host\] knowledge\/notes\.md:3/);
+
+  // record --status blocked --blocked-kind dependency 命中宿主自解规则时拒收；带 --not-mine 放行
+  const ak = (...a) => spawnSync(process.execPath, [BIN, ...a], { cwd: dir, encoding: 'utf8', env: { ...process.env, ACCEPTKIT_PROJECT: dir, HOME: dir } });
+  const denied = ak('record', 'r1', '--expect', 'A1', '--status', 'blocked', '--blocked-kind', 'dependency',
+    '--actual', '测试号登录触发频控限流，提示访问太频繁，设备未登录', '--unlock', '等服务端解除限流');
+  assert.notEqual(denied.status, 0);
+  assert.match(denied.stderr, /命中已有自解规则/);
+  assert.match(denied.stderr, /\[host:demo-host\] knowledge\/notes\.md:3/);
+
+  const allowed = ak('record', 'r1', '--expect', 'A1', '--status', 'blocked', '--blocked-kind', 'dependency',
+    '--actual', '测试号登录触发频控限流，提示访问太频繁，设备未登录', '--unlock', '等待外部审批单完成',
+    '--not-mine', '已按宿主限流放行操作提交工单，当前卡在外部管理员审批');
+  assert.equal(allowed.status, 0, allowed.stderr);
+
+  // 不相关外部依赖（无自解规则）正常放行
+  const unrelated = ak('record', 'r1', '--expect', 'A1', '--status', 'blocked', '--blocked-kind', 'dependency',
+    '--actual', '后端策略配置尚未下发到灰度环境', '--unlock', '等后端下发配置');
+  assert.equal(unrelated.status, 0, unrelated.stderr);
 });

@@ -79,7 +79,10 @@ export function deviceBoardHtml(root) {
   const rows = deviceRows(root);
   if (!rows.length) return '<div class="devs dim">本机设备：没有在跑的</div>';
   const on = rows.filter(r => !r.off).length, bad = rows.filter(r => r.level !== 'ok').length;
-  return `<details class="devs"${bad ? ' open' : ''}><summary><b>本机设备</b> ${on} 台在跑${bad ? ` · <span class="t-bad">${bad} 处对不上</span>` : ''}</summary><ul>`
+  return `<details class="devs"${bad ? ' open' : ''}><summary><b>本机设备</b> ${on} 台在跑${bad ? ` · <span class="t-bad">${bad} 处对不上</span>` : ''}</summary><div class="devs-pop"><ul>`
     + rows.map(r => `<li class="dv-${r.level}"><code>${esc(r.window)}</code> <span class="dim">${esc(r.platform)}</span> — ${esc(r.use)}</li>`).join('')
-    + `</ul><div class="dim">窗口标题就是左边这个名字：iOS 被需求占着时 acceptkit 会在名字后面加「 ▸ 需求」（切到 Simulator 时刷新）；Android 的是 AVD 名，关机时可以 <code>acceptkit device rename avd:&lt;旧名&gt; --to &lt;新名&gt;</code>。对不上的要先问清楚再动，acceptkit 不会替你关设备。</div></details>`;
+    + `</ul><div class="dim">窗口标题就是左边这个名字：iOS 被需求占着时 acceptkit 会在名字后面加「 ▸ 需求」（切到 Simulator 时刷新）；Android 的是 AVD 名，关机时可以 <code>acceptkit device rename avd:&lt;旧名&gt; --to &lt;新名&gt;</code>。对不上的要先问清楚再动，acceptkit 不会替你关设备。</div></div></details>`;
 }
+
+// 管理页面在子进程里调它（server.mjs deviceBoard），simctl / adb 是同步的，不能占着服务主进程
+if (process.argv[1] && process.argv[1].endsWith('device-board.mjs') && process.argv[2] === '--html') process.stdout.write(deviceBoardHtml(process.argv[3]));

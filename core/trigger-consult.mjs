@@ -249,8 +249,10 @@ export function addProposal(root, { demand, caseName, node, real, evidence, how,
   xs.push({ id, demand: demand || null, case: caseName, node, real: String(real), evidence: ev, how: String(how), prep: prep ? String(prep) : null, catches: String(catches), status: 'proposed', at: new Date().toISOString() });
   saveProposals(root, xs); return xs.at(-1);
 }
-export function decideProposal(root, id, { adopt, by, quote }) {
-  if (!by || !String(quote || '').trim()) throw new Error('改不改是 owner 的决定：要 --by <他> --quote "<原话>"');
+// 改（adopt）执行者自己定，写 why；不改（reject）= 接受只验判定那一段的风险，只认 owner 原话
+export function decideProposal(root, id, { adopt, by, quote, why = null }) {
+  if (adopt && !by) { if (String(why || '').trim().length < 6) throw new Error('改成真实触发：写 --why "<为什么改得成、要补什么>"'); by = 'executor'; quote = String(why); }
+  else if (!by || !String(quote || '').trim()) throw new Error('不改 = 接受只验判定那一段的风险，只认 owner 本人：要 --by <他> --quote "<原话>"（改得成就自己 --adopt --why …）');
   const xs = loadProposals(root), p = xs.find(x => x.id === id); if (!p) throw new Error(`没有建议 ${id}`);
   Object.assign(p, { status: adopt ? 'adopted' : 'rejected', decided_by: String(by), quote: String(quote), decided_at: new Date().toISOString() });
   saveProposals(root, xs); return p;

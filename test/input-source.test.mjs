@@ -113,14 +113,16 @@ test('用例评审时：改动面没有真实触发 plan check 不通过；consu
     '--evidence', 'src/net/Assembler.kt:2 这个字段按请求的域名算出来', '--evidence', 'src/debug/NetPanel.kt:1 调试页按钮发真实请求',
     '--how', '在调试页点发送，发一条真实请求', '--catches', '字段按真实请求算得对不对');
   assert.equal(ok.status, 0, ok.stderr);
-  // 研究卡收掉，owner 卡片是一份他不看代码也能定的说明
-  const att = cards().find(x => x.subject === 'trigger_proposal');
+  // 研究卡收掉，变成执行者自己定改不改的卡（测法归执行者管，不问 owner）
   assert.ok(!cards().some(x => x.kind === 'trigger_consult' && x.title.includes('不是真实触发')));
-  assert.match(att.question, /真实情况下：用户打开任意网页[\s\S]*代码依据：src\/net\/Assembler\.kt:2[\s\S]*建议改成：在调试页点发送[\s\S]*不用先补东西[\s\S]*能多验到：字段按真实请求算得对不对[\s\S]*要不要改/);
-  // 改不改只认 owner 原话
+  assert.ok(!cards().some(x => x.subject === 'trigger_proposal'), '不出等 owner 的卡片');
+  const due = cards().find(x => x.kind === 'proposal_due');
+  assert.deepEqual(due.proposals, ['T1']); assert.match(due.detail[0], /在调试页点发送[\s\S]*字段按真实请求算得对不对/);
+  // 改：执行者定，要写 why；不改 = 接受风险，只认 owner 原话
   assert.notEqual(ak('consult', 'decide', 'T1', '--adopt').status, 0);
-  assert.equal(ak('consult', 'decide', 'T1', '--adopt', '--by', 'owner', '--quote', '改吧').status, 0);
-  assert.match(cards().find(x => x.kind === 'trigger_consult').title, /同意改成真实触发的 1 处，用例还没改/);
+  assert.match(ak('consult', 'decide', 'T1', '--reject', '--by', 'executor', '--quote', '不改').stderr, /只认 owner/);
+  { const r = ak('consult', 'decide', 'T1', '--adopt', '--why', '调试页按钮现成可用'); assert.equal(r.status, 0, r.stderr); }
+  assert.match(cards().find(x => x.kind === 'trigger_consult').title, /定了改成真实触发的 1 处，用例还没改/);
   // ops set --input 写进操作库，写错拒收
   assert.equal(ak('ops', 'set', 'read-x', '--input', 'real').status, 0);
   assert.equal(JSON.parse(readFileSync(join(dir, 'ops', 'registry.json'), 'utf8')).ops['read-x'].input, 'real');

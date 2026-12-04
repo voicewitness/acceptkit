@@ -43,15 +43,17 @@ description: |
    `shot` 查到会拒绝，并列出画面上能点的按钮和坐标。截完打开图看一眼。一张都没有的 run 记不了 pass。
    截完 `shot` 还会当场查：几乎纯色（白屏 / 黑屏 / 加载中）直接拒收，只有节点的 `shows` 全在画面上读到了（空状态、一行提示的页面）才改成提示；和上一张几乎一样会提示「动作可能没生效」；
    节点写了 `shows: ["<这一步画面上应该出现的字>"]` 时，读得到画面层级就核对，缺了拒收（只有 OCR 时只提示）。
-8b. **知识先判层再写。** 用户说「记一下」「我这边还要 …」「我习惯 …」时，先问这条对谁成立：
-   只对他本人 / 这台电脑（代理规则、显示器、个人步骤）→ `prefs set`；只对这个项目（账号、构建、危险操作）→ `know add`；
-   对所有用户都成立 → 才改 acceptkit 自己的代码和手册（那是改开源工具，要用户点头）。拿不准就当用户层，别往工具里写。
+8b. **知识先判层再写，绝不把业务 / 特定 App 的知识写进基建或全局偏好。** 用户说「记一下」「我这边还要 …」「我习惯 …」时，先判这条对谁成立：
+   - 只对他本人 / 这台电脑、且与具体业务 App 无关（代理规则、显示器、通用卸载原则）→ `prefs set`（L0 本机偏好）；
+   - 对某个被测宿主 App 通用、跨多个业务验收项目共享（该 App 的重装首启/SSO 流程、导航入口、通用操作）→ 先 `know add` 再 `know promote --to host:<宿主>`（L1 宿主知识包）；
+   - 只对当前业务验收项目成立（本项目策略、调试口、项目专属操作）→ `know add`（L2 项目知识）；
+   - 对所有开源用户都成立 → 才改 acceptkit 自己的代码、测试和手册（那是开源基建，严禁出现任何私有工具名、内部产品/宿主名、账号或坐标）。拿不准就落 L2 项目层，别往工具或 L0 全局偏好里写。
 8c. **像 QA 一样验：结论默认在界面上看，命令行是例外。** 每条断言默认在界面上验，证据是读到结论那一刻的 app 截图（`observe` 的 UI 通道截；app 自带的调试页也算界面）——
    先找界面上的验法，找过确实看不到，才在用例里给那条断言写 `via`（log / diag / debugger / cli）和 `why_not_ui`（为什么界面上看不到），评审单会把这几条和理由列给用户过目。
    用命令行验的，证据也要 `observe` 亲自采：把取日志的命令、调试器脚本登记成操作库配方，由 observe 去跑；你自己跑完交来的文件只能参考，不算证据齐。
    **缺证据不是验不了。** 界面上的断言没有那张截图、命令行断言不是 observe 采的，`next` 会出 `evidence_gap`：照它重试补齐，不要改记 `blocked`；
    截图或采集本身失败是取证手段的问题（`apparatus` 记一笔再重试），同一条连续 3 次补不上才 `blockers --raise` 问用户。缺证据的结论在看板上显示「证据不全」，不算通过。
-9. **机密不外流。** 测试账号用 `acceptkit account` 管：要账号先 `account list`（别去问用户再要一遍），脚本取值 `account get <id> <字段>` 直接喂给设备；
+9. **机密不外流。** 测试账号用 `acceptkit account` 管：要账号先 `account list`（别去问用户再要一遍），脚本取值 `account get <id> <字段>` 直接喂给设备；新登记的 id 写成 `<组>-<编号>`（如 `normal-01`，组说清这类号拿来干什么，kind 记同一个组名，desc 写谁给的、有什么限制），配方里写组名（`account get normal phone`）就取组里编号最小的那个，一个号被限流就把它挪走换下一个，不用改配方；改 id 用 `account rename`（连配方和用例里的引用一起改）；
    用户给了新账号 `account set <id> … --field 字段=值 --by <他>`。值只存在这台机器上（不进项目目录），证据、报告、日志里自动换成 `***`。
    其他机密写进知识时标 `#secret`，同样会被遮蔽。
 
@@ -99,16 +101,25 @@ acceptkit know profile                         # ⑧ 环境画像 + 缺口清单
 
 **停止条件由工具给，不由你判断：**
 
-- 清单里只剩 `attention` 卡片：把卡片上的 question 原样交给用户（不改写、不替他答），停下等回答。
+- 清单里只剩 `attention` 卡片：把卡片上的 question 原样交给用户（不改写、不替他答），再起 `acceptkit wait <需求> --json` 等他在看板上答，然后停下。
+  宿主能后台跑命令、结束时叫醒你的就放后台（Claude Code：`run_in_background`）；不能的前台跑，`--timeout` 别超过宿主给一条命令的时限。
+  wait 一返回就回到第 1 步接着做：看板上的答复工具已经记下了，不用再跑 on_reply；`woke` 是 `timeout` 表示还没人答，要接着等就再起一次。用户改在聊天里回，照第 0 步先记，挂着的 wait 不用管（同一需求新起的会顶掉旧的）。
 - 清单为空：报告都出完了（要出报告时清单里有 `report_due`），用 `link <需求>` 把报告地址给用户。别再 `report` 一遍。
 - `attention` 和别的卡片并存：attention 照样问，与它无关的卡片照常做。
 - **用户一回复，先记再做（第 0 步）。** 用户的话只在聊天里，工具看不到；你照着做了却没记，下一轮会把定过的事再问一遍。所以每张等回答的 attention 卡片都带 `on_reply`：
-  评审单批准 → `plan approve`；finding 拍板 → `plan decide`（一句话回了几条就 `--finding F1,F2`，选了某个选项带 `--option`，看不懂 → `plan bounce`）；阻塞答复 → `blockers --ack`；放行设备 → `config add gate.allow` 再 `device acquire`。
-  用户亲自批准时，`--by` 写他、`--quote` 照抄他的话。执行者获明确授权批准评审单时，按铁律 3 填写代理授权字段；其他回答仍只能记用户原话。他的回答不要用 `plan settle --kind answered` 收：那是给查实的事实用的，会丢原话。
+  评审单批准 → `plan approve`；finding 拍板 → `plan decide`（一句话回了几条就 `--finding F1,F2`，选了某个选项带 `--option`，看不懂 → `plan bounce`）；阻塞答复 → `blockers --ack`；提问答复 → `ask answer`；测法建议 → `consult decide`；放行设备 → `config add gate.allow` 再 `device acquire`。
+  用户在看板上答的，工具已经记了（卡片上带 `answer` 的，看板都能直接答），不用你再记。
+- **owner 答了不等于做完了。** 定了的 finding、答了的提问会出 `owner_answered` 卡片：照答复做，做完 `plan follow <需求> --id F3,Q2 --note "<做了什么>"`；答复的意思是什么都不用做，也记一句。
+  用户亲自批准时，`--by` 写他、`--quote` 照抄他的话。执行者获明确授权批准评审单时，按铁律 3 填写代理授权字段；其他回答仍只能记用户原话，写成执行者自己会被拒。他的回答不要用 `plan settle --kind answered` 收：那是给查实的事实用的，会丢原话。
 
 | 卡片 | 你做什么 |
 |---|---|
 | `attention` | 有事等人（批准评审单、拍板 finding、解除阻塞、加设备）：评审单在明确代理授权范围内按铁律 3 批准；其余 question 原样问用户；没有 question 的阻塞照 note 先 `blockers --raise`，把输出原样交给用户；用户回了，先跑 `on_reply` 记下他的原话 |
+| `owner_answered` | owner 答过的事（看板上点的、聊天里记的）：照答复做，做完 `plan follow` 记下做了什么 |
+| `pre_due` | 运行的前提与环境（用例 preconditions、provenance 被测物标识、项目 `env.baseline` 基线不变式、残留覆盖文件 `override_files`、当前分支生效配置集 `configsets`）还没在设备上核过：可用 `pre <运行> --evidence <综合诊断文件> --all` 或 `pre <运行> --check` 一次性批量核，或逐条 `pre <运行> --item\|--pin\|--base\|--cfg\|--override …`；不成立先把环境弄对，弄不对 `--fail --actual …` 并把断言记 blocked。没核完 observe / record 不收 pass、fail；核对 90 分钟内有效，换设备、重新占用或跨会话/跨运行动过设备都会立刻失效 |
+| `run_needed`（多环境批次） | `next` 已按环境分批排好顺序（非破坏性优先、与当前设备环境一致优先、最小化构建/账号/配置切换代价）；可用 `acceptkit batch <需求>` 查看全部批次与多臂合并顺序，用 `acceptkit batch <需求> --open B1` 按批批量开跑 |
+| `unexec_due` | 用例判了不可执行：**你来定，不问 owner**（用例归你管）。补得齐 → `plan unexec --choice keep --why …` 后补齐；评审单里另一条已验到同样的东西 → `--choice superseded --replaced-by <那条>`（这条退役）；这次确实验不了 → `--choice drop`（报告列为没覆盖）。补得齐就补，别为了省事移出；结果 owner 在需求页看得到 |
+| `unexec_fix` | 定了保留的跑不了的用例：照 detail 补齐，`clarify <用例> --executable --why "<补了什么>"` 后照常开运行；确实补不了改判 `plan unexec --choice drop|superseded --why …` |
 | `plan_draft` / `finding_unclear` | 评审单没写完 / finding 写得 owner 定不了：照 detail 补，`plan check` |
 | `blocker_own` | 自己的能力缺口：补上后 `blockers --resolve`，或按 note 补登记、补上报。不知道输入从哪来、结果在哪看：先 `consult <运行> --expect E` |
 | `blocker_unasked` | 要用户答的阻塞，先写成他能拍板的问题再提：`blockers <D> --set B1,B2 --ask "<问句？>" --why-you "<你为什么解决不了>" --option "做法 => 后果" --option "…" --recommend "<选哪个、为什么>"`。解锁条件（下发侧要做什么、判据是什么）是给你自己看的，不是问题；同一件事卡住几条就一次写一组 |
@@ -157,6 +168,7 @@ acceptkit know profile                         # ⑧ 环境画像 + 缺口清单
 
 | 用户说 | 你做 |
 |---|---|
+| 给一个 MR / 一段代码改动要写用例 | 先研究再写：`scope <D> --range <base>..<head> [--repo 名=路径]`（或 `--patch f.diff`；拉分支、取 diff 是你的事），拿到要覆盖的代码清单和调用关系。逐项写用例，每条用例声明覆盖哪几项、这一项坏了哪条预期会失败：`clarify <用例> --covers K1=E2+E3`（坏了端上分不出来的别认领）；一次输入一步，预期挂在那一步上、写明是哪个值（Q44）；建评审单给 `--repo`（git / worktree 自动看出改动）；标「删段」的项照 next 的 scope_audit_due 卡逐题答五问；调用关系里生产代码的调用方是真实触发的线索；五问答「不受影响」要带 `--evidence <文件>:<行>|<运行>`；有存活生产调用方的删段不许 skip，照 scope_chain_due 卡从展开的调用链里找真实入口、写真实触发的稳定性用例（不崩 / 回调回来 / 下游收到），`scope <D> --chain <编号> --entry … --path … --case <用例>`；登记过用例研究关联知识（`scope know add --id … --doc 文件|--cmd "只读查询命令" --note …`）的，研究时读（带占位符的 `scope <D> --consult <知识> --var 名=值`），`--chain` 时 `--know` 记下用了哪条；没有存活调用方、确实不用测的 `scope <D> --skip <编号> --why …`（说靠单测兜底的加 `--test <文件>:<行>`）；调用方在宿主仓的加 `--also 宿主=路径`。`plan check <D>` 对账：用例没声明、编号不存在、生产代码改动没覆盖，都拦。见 `docs/scope.md` |
 | 贴需求 / bug / 一句话 | `plan new <D> --title "…" --platform …`，拆改动面：`plan add-case <D> --surface S1 --change "…" --reuse a,b --new c`，要产品定的行为变更写 `plan finding`（必须写清性质 / 影响 / 为什么 / 选项+后果 / 推荐，人话；同一件事有进展就 `--finding Fxx` 改写原条，不另开。见 `docs/finding-quality.md`） |
 | 「批准」 | 默认记用户原话：`plan approve <D> --by <他> --quote "<他的原话>"`。明确授权执行者批准用例时，按铁律 3 记录授权和本次批准理由；不扩展到其他审批 |
 | 取证手段自己坏了 | 挂在断言上的：`record … --failure-of apparatus`（不能记 fail）；整轮的折腾：`apparatus <run> --what "…" --fix "…" [--cost N]`。看一眼本轮噪音量：`apparatus <run>` |
@@ -164,6 +176,7 @@ acceptkit know profile                         # ⑧ 环境画像 + 缺口清单
 | 「出报告」 | `report <run>`；`bug <run> --expect E` 出缺陷单 |
 | 「报告地址」「发我链接」 | `link [<运行|需求|用例>]`：直接给停在那份报告上的网址；没点名就是最近一次运行，需求停在最新一轮。不要让用户自己去看板里找 |
 | 「加一条用例」 | `new <case> …` 后照打印的质量标准写；`validate <case>` 不达标就按「修法」改，确属例外才写 `quality_waive`（带理由）；「机器判断不了」的问题由你逐条写出答案和依据给用户看，判断留给用户（评审单批准时） |
+| owner 指出 acceptkit 产出的用例 / 看板 / 执行哪里不对 | 不只改这一条：先读 `docs/reflect.md` 七问，判断工具能不能根治（检查、状态、闸门、钩子），改工具并补测试，再改实例；`lesson add --what … --route … --why … --fix <文件> --by <他>` 记下，同一件事带 `--same L<n>`（第二次只补提示会被拒）。`lesson list` 看哪些事反复出现 |
 | 「记一下」 | 先判层（铁律 8b）：项目的 `know add "…"`，他个人的 `prefs set`；找：`know find #标签 关键词`；改 / 删：`know edit|rm <文件>:<行号>` |
 | 发现某操作在某平台的做法（或某平台做不了） | 写回操作库：`ops set <id> --platform P --how … --source "…"`，自己推测的加 `--guess`，实测跑通的加 `--verified "<何时在哪跑通>"`；做不了写 `--absent "<原因>"`。新操作要带 `--title`（平台中立）和 `--why`。推测的配方先 `observe <run> --expect <id> --try` 试跑（真执行、不记结论），核对读值和截图后 `ops verify`，再正式观测。不手改 `ops/registry.json` |
 | 「允许这台设备 / 这个租户」 | `config add gate.allow …`（用户说了才加，note 写清是谁允许的） |

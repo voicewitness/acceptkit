@@ -27,7 +27,7 @@ test('timing / tune：记结论就有时间线；按用例汇总；优化包打�
     tree: [{ op: '打开「首页」', tags: { carrier: 'page' }, shows: ['你好'], expect: [{ id: 'E1', assert: '页面顶部显示「你好」', judge: 'human', human_why: '人看' }] }] }));
   const ak = (...a) => spawnSync(process.execPath, [BIN, ...a], { cwd: dir, encoding: 'utf8', env: { ...process.env, ACCEPTKIT_PROJECT: dir, HOME: dir } });
   const ok = (...a) => { const r = ak(...a); assert.equal(r.status, 0, a.join(' ') + '\n' + r.stderr); return r; };
-  ok('plan', 'new', 'D1', '--title', '首页问候', '--platform', 'web');
+  ok('plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
   ok('plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ok('plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   ok('run', 'c1', '--demand', 'D1');

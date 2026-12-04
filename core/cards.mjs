@@ -13,11 +13,22 @@ import { RESEARCH_STEPS } from './claims.mjs';
 const ak = s => `acceptkit ${s}`;
 const reply = (command, argv) => ({ command, argv: ak(argv) });
 import { RESEARCH_REAL } from './input-source.mjs';
+// 看板上直接答：卡片带一份「怎么答」，看板照它画选项和输入框，服务端照它拼命令跑。
+// 页面只回传答的是哪一项（key）、选了第几个、写了什么；命令从服务端重算的卡片里取，不经页面。服务端在 argv 后面补 --by --quote。
+// 每项：{ key, question, argv: [命令词…], options?: [{ label, effect?, args }], pick?: required|optional, recommend?, context? }
+const answerItem = (key, question, argv, options = null, { pick = 'required', recommend = null, context = null } = {}) =>
+  ({ key, question, argv, ...(options?.length ? { options, pick } : {}), ...(recommend ? { recommend } : {}), ...(context ? { context } : {}) });
 const clip = (s, n) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
 
 /** 卡片种类与顺序：next 按这个顺序排；看板 / 手册引用同一份 */
 export const CARD_KINDS = {
   attention: '有事等人：原样交给用户，与它无关的卡片照常做；用户回了先跑 on_reply 记下原话',
+  owner_answered: 'owner 答过的事（看板上点的、聊天里记的）：照答复做，做完 plan follow 记下做了什么',
+  proposal_due: '写好的测法建议：执行者自己定改不改（改得成就改）；改不成要接受风险才登记 finding 问 owner',
+  pre_due: '运行的前提与环境（用例 preconditions、被测物标识、项目基线、残留覆盖文件、生效配置集）还没在设备上核过：逐条核或 --evidence --all / --check 批量核，核完才判断言',
+  unexec_due: '用例判了不可执行：执行者自己定补齐 / 替代退役 / 移出（plan unexec），写清为什么',
+  unexec_fix: '定了保留的不可执行用例：补齐前置，clarify --executable 后再跑',
+  handover_due: '本需求接替了旧需求，旧需求里还有未交代去向的用例：逐条记明承接 / 退役 / 放弃（demand handover）',
   plan_draft: '评审单还没写完或没过检查',
   replay_due: '这条用例有执行缓存（上次跑通的动作）：先 replay 放一遍，跟上次差别大工具会自己作废缓存、退回待测',
   case_review_due: '用例评审没过：打评审包交新上下文盲审，照 fix 改到每项 ≥ 2 分',
@@ -34,6 +45,7 @@ export const CARD_KINDS = {
   rejected: '盲审驳回：照理由补证据，重新判',
   review_due: '有证据还没盲审',
   report_due: '断言都有结论、证据都审过：出报告',
+  observe_upgrade_due: '这几条断言本次按「暂时没写机判配方」手记通过：跑通后补成 observe 机判配方，下轮回归不再靠手记',
   shot_missing: '结论来自一张 app 截图都没有的运行：开新运行重测、截图',
   run_misfiled: '运行挂错了需求：改挂回出处需求，或请 owner 把用例加进评审单',
   evidence_gap: '记了 pass / fail 但证据不全（报告列成缺口，看板显示「证据不全」，不算通过）：缺证据不是验不了 —— 照 note 重试，补齐证据',
@@ -59,6 +71,36 @@ export const CARD_KINDS = {
 };
 
 // ---- 评审单 ----
+// 改动研究：评审单说了有代码改动、还没研究 —— 写用例之前先做，否则切点进不了清单
+export function scopeDueCard(D, code, args) {
+  const what = (code.repos || []).filter(r => r.files).map(r => `${r.name} ${r.branch} 相对 ${r.base_ref} ${r.ahead} 个提交、${r.files} 个文件`).join('；') || code.range;
+  return { kind: 'scope_due', demand: D, title: `这次有代码改动（${what}），写用例前先研究改动`,
+    note: ak(`scope ${D}${args}`) + '：列出每个改动项和调用方；生产代码每一项都要有用例覆盖或写明不测的理由',
+    read: `plan/${D}` };
+}
+// 删段五问：删了一段、函数还留着的切点，留下来的调用链逐题过（返回值、回调、nil、线程、副作用）
+export function scopeAuditCard(D, items, questions) {
+  return { kind: 'scope_audit_due', demand: D, title: `${items.length} 个删段切点的调用链五问还没答完`,
+    detail: [...questions.map((q, k) => `第 ${k + 1} 问 ${q}`), ...items.slice(0, 12).map(i => `${i.id} ${i.where}：还差第 ${i.miss.join('、')} 问；调用方 ${i.callers || '（清单里没找到）'}`)].map(x => clip(x, 200)),
+    note: '逐个切点读删掉的那段和它的调用方，每一问二选一：' + ak(`scope ${D} --audit <编号> --q <题号> --ok --why "<为什么不受影响>"`) + ' 或 ' + ak(`scope ${D} --audit <编号> --q <题号> --risk --case <用例> --expect <预期>`) + '（会出事的写成预期，并在 covers 的 fails 里点名）；答「不受影响」要带 --evidence <文件>:<行>（兜住它的代码）或 <运行 id>。'
+      + '先看这一项还有没有存活的生产调用方（scope 清单里的调用关系）：有的不许 skip，要认领链路和真实触发它的用例（见 scope_chain_due）；没有的才谈得上 skip，理由说靠单测兜底的要 --test <文件>:<行>',
+    read: `plan/${D}` };
+}
+// 有存活生产调用方的删段：留下来的调用链在端上跑得到，要认领入口、链路和真实触发它的稳定性用例
+export function scopeChainCard(D, items, criteria, hasKnow) {
+  return { kind: 'scope_chain_due', demand: D, title: `${items.length} 个有存活调用方的删段还没认领运行期链路`,
+    detail: items.slice(0, 12).flatMap(i => [`${i.id} ${i.where}：${i.callers} 处存活的生产调用方`, ...i.up.slice(0, 2).map(p => clip(`  ↑ ${p}`, 220))]),
+    note: `每项从调用链里找真实入口（用户动作 / 系统事件），写真实触发它的用例，预期写稳定性判据：${criteria.join(' / ')}；再 `
+      + ak(`scope ${D} --chain <编号> --entry "<入口>" --path "<入口 → … → 被删处>" --case <用例>${hasKnow ? ' --know <关联知识>' : ''}`) + '。这类删段不能 skip',
+    read: `plan/${D}` };
+}
+// 登记了的关联知识：研究时要读（带占位符的由宿主填值读），读了要用
+export function scopeKnowledgeCard(D, srcs) {
+  return { kind: 'scope_knowledge_due', demand: D, title: `${srcs.length} 份登记的用例研究关联知识还没读`,
+    detail: srcs.map(x => clip(`${x.id}：${x.note}${x.vars?.length ? `（要填 ${x.vars.join('、')}）` : ''}`, 200)),
+    note: ak(`scope ${D} --consult <知识> [--var 名=值]`) + '：输出落盘；读全文，用它找删段的入口和该补的用例，--chain 时 --know 记下用了哪条',
+    read: `plan/${D}` };
+}
 export function planMissingCard(D) {
   return { kind: 'plan_draft', demand: D, title: `需求 ${D} 还没有评审单`,
     note: ak(`plan new ${D} --title "<一句话说清要验什么>" --platform ios|android|web`) + '，再逐条 plan add-case 填改动面',
@@ -117,23 +159,20 @@ export function triggerConsultCard(D, items) {
       + `追不到任何入口、也补不出来：这一步写 input.research = { tried, alt, verdict: "none" }，再登记 finding 交 owner 定要不要接受只验判定那一段的风险`,
     read: `plan/${D}` };
 }
-/** 执行者写好了测法建议：owner 不看代码也能定改不改 */
-export function triggerProposalCard(D, p) {
-  return { kind: 'attention', subject: 'trigger_proposal', demand: D, proposal: p.id,
-    title: `${p.id} 等 owner 定：${p.case} 的 ${p.node} 要不要改成真实触发`,
-    question: clip([`用例 ${p.case} 的 ${p.node} 现在不是真实触发，只验了判定那一段。`,
-      `真实情况下：${p.real}`, `代码依据：${p.evidence.join('；')}`, `建议改成：${p.how}`,
-      p.prep ? `开测前要先：${p.prep}` : '不用先补东西，现在就能这么测。', `改了以后能多验到：${p.catches}`, '要不要改？'].join('\n'), 900),
-    options: [`1. 改 => 执行者照建议${p.prep ? '先补好入口，' : ''}把这一步换成真实触发、改用例，原来注入得出的结论不再作数`,
-      `2. 不改 => 这一步继续用注入，只算低分证据：「${clip(p.catches, 60)}」这一段没人验`],
-    note: '把 question 和 options 原样交给用户。他一回复，先跑 on_reply 记下原话',
-    on_reply: reply('consult_decide', `consult decide ${p.id} --adopt|--reject --by <他> --quote "<原话>" --json`),
+/** 写好了测法建议：改不改由执行者定（用例和测法的升级归执行者管，12-01 用户：「用例的生成和升级都是你在管理，应该你来决策」）。
+ *  改得成就改；改不成、要接受「只验判定那一段」的风险，才登记 finding 问 owner */
+export function proposalDueCard(D, ps) {
+  return { kind: 'proposal_due', demand: D, proposals: ps.map(p => p.id), cases: [...new Set(ps.map(p => p.case))],
+    title: `${ps.length} 份测法建议等你定改不改（${ps.slice(0, 6).map(p => p.id).join('、')}${ps.length > 6 ? ' 等' : ''}）`,
+    detail: ps.slice(0, 12).map(p => clip(`${p.id} ${p.case} ${p.node}：${p.how}${p.prep ? `（先：${p.prep}）` : ''}；能多验到：${p.catches}`, 200)),
+    note: `逐份定，不问 owner：改得成就 ${ak('consult decide <T> --adopt --why "<为什么改得成、要补什么>"')} 然后照建议改用例；`
+      + `真实入口确实补不出来：这一步写 input.research = { tried, alt, verdict: "none" }，登记 finding 交 owner 定要不要接受只验判定那一段的风险（不改只认 owner 原话：consult decide <T> --reject --by <他> --quote …）`,
     read: `plan/${D}` };
 }
-/** owner 同意改，用例里那一步还不是真实触发：执行者照建议改 */
+/** 定了改，用例里那一步还不是真实触发：执行者照建议改 */
 export function triggerAdoptedCard(D, ps) {
   return { kind: 'trigger_consult', demand: D, cases: [...new Set(ps.map(p => p.case))],
-    title: `owner 同意改成真实触发的 ${ps.length} 处，用例还没改（${ps.map(p => p.id).join('、')}）`,
+    title: `定了改成真实触发的 ${ps.length} 处，用例还没改（${ps.map(p => p.id).join('、')}）`,
     detail: ps.map(p => clip(`${p.id} ${p.case} ${p.node}：${p.how}${p.prep ? `（先：${p.prep}）` : ''}`, 160)),
     note: `照建议${ps.some(p => p.prep) ? '先补好入口，再' : ''}建成操作并标真实触发（${ak('ops set <op> --platform P --how … --input real')}），把那一步挂上这个 op_id，${ak(`plan recheck ${D} --why "<照哪条测法建议改的>"`)} 记下`,
     read: `plan/${D}` };
@@ -147,6 +186,8 @@ export function asksCard(D, xs) {
       ...(x.not_mine ? [`  （执行者越过了「${clip(x.overrode_text || x.overrode || '', 60)}」：${clip(x.not_mine, 100)}）`] : [])].join('\n')).join('\n\n'),
     note: '把 question 原样交给用户，一次交全部，别逐轮重复列。他答了哪条就先跑 on_reply 记下原话',
     on_reply: reply('ask_answer', `ask answer ${D} <Qn> --by <他> --quote "<原话>" [--option <序号>] --json`),
+    answer: xs.map(x => answerItem(`Q:${x.id}`, x.question, ['ask', 'answer', D, x.id],
+      (x.options || []).map((o, i) => ({ label: String(o), args: [`--option=${i + 1}`] })), { pick: 'optional', recommend: x.recommend ? clip(x.recommend, 200) : null, context: x.context ? clip(x.context, 400) : null })),
     read: `plan/${D}` };
 }
 
@@ -166,7 +207,7 @@ export function caseRereviewCard(D, items) {
     title: `${items.length} 条用例跑过了还有 2 分的项：照实际做的补到 3，或判不可执行`,
     detail: items.flatMap(x => [`${x.case}（${x.run}）：${x.items.map(i => `${i.pos || i.at} ${i.dim}`).join('、')}`,
       ...(x.actions.length ? ['  这次执行实际做了：', ...x.actions.slice(0, 10).map(a => `    ${clip(a, 140)}`)] : [])]),
-    note: `${ak('clarify <用例> --json')} 看那次执行的事实，写回后重新打包盲审（assess --pack --changed）。做不了的整条：${ak('clarify <用例> --unexecutable --why "…"')}`,
+    note: `${ak('clarify <用例> --json')} 看那次执行的事实，写回后重新打包盲审（assess --pack --changed）。做不了的整条：${ak('clarify <用例> --unexecutable --why "…" --fix "<要补什么才能跑>"')}（之后照 unexec_due 卡片自己定补齐 / 替代 / 移出）`,
     read: `plan/${D}` };
 }
 
@@ -189,6 +230,42 @@ export function findingUnclearCard(D, f, problems) {
     read: `finding/${D}/${f.id}` };
 }
 
+/** 性质是用例 / 环境问题的 finding：不用 owner 定，执行者修掉后收口 */
+export function findingOwnCard(D, f) {
+  return { kind: 'finding_own', demand: D, finding: f.id, title: `${f.id} 是${f.kind === 'env' ? '环境' : '用例 / 工具'}问题，不用 owner 定：${clip(f.what, 60)}`,
+    note: `修掉它（改用例、修工具、恢复环境），再收口：${ak(`plan settle ${D} --finding ${f.id} --kind executor --evidence <文件:行 或 运行> --note "怎么修的"`)}；某个选项意味着接受风险 / 改验收范围 / 动别人排期 / 改已定的决定 / 删改 owner 原话，才交给 owner：${ak(`plan finding ${D} --finding ${f.id} --owner-reason risk|scope|schedule|decided|quote`)}；其实是产品 / 设计 / 需求的问题：改性质 ${ak(`plan finding ${D} --finding ${f.id} --kind product_bug|design_gap|spec_unclear`)}`,
+    read: `finding/${D}/${f.id}` };
+}
+
+// ---- 不可执行的用例 ----
+/** 用例判了不可执行：怎么处理是执行者的事（用例的生成、升级、替代、退役都归执行者管），不问 owner。
+ *  12-01 用户：「这个我做不了决策呀……用例的生成和升级都是你在管理，应该你来决策」。处理结果进需求页「批准与改动记录」，owner 看得到、可推翻 */
+export function unexecDueCard(D, name, title, ux) {
+  return { kind: 'unexec_due', demand: D, case: name, title: `用例 ${name} 跑不了，你来定怎么处理`,
+    detail: [`「${clip(title, 40)}」跑不了的原因：${clip(ux.why, 200)}`, `要补：${clip(ux.fix || '（判不可执行时没写）', 160)}`],
+    note: `三选一，写清为什么：补得齐 → 补齐后 ${ak(`clarify ${name} --executable --why "<补了什么>"`)}（先记下要补：${ak(`plan unexec ${D} --case ${name} --choice keep --why "…"`)}）；`
+      + `已有别的用例验到同样的东西 → ${ak(`plan unexec ${D} --case ${name} --choice superseded --replaced-by <评审单里的那条> --why "…"`)}（这条退役，后面的需求不再复用）；`
+      + `这次确实验不了 → ${ak(`plan unexec ${D} --case ${name} --choice drop --why "…"`)}（报告里列为没覆盖）。补得齐就补，别为了省事移出`,
+    read: `plan/${D}` };
+}
+/** 定了保留：补齐前置，清掉不可执行再跑 */
+export function unexecFixCard(D, name, ux, d) {
+  return { kind: 'unexec_fix', demand: D, case: name, title: `${name} 定了保留：补齐后再跑`,
+    detail: [`跑不了的原因：${clip(ux.why, 160)}`, `要补：${clip(ux.fix || '（判不可执行时没写）', 160)}`, `为什么保留：${clip(d.why_choice || d.quote || '', 120)}`],
+    note: `补齐后 ${ak(`clarify ${name} --executable --why "<补了什么>"`)}，再照 run_needed 开运行；确实补不了，改判 ${ak(`plan unexec ${D} --case ${name} --choice drop|superseded --why "…"`)}`,
+    read: `plan/${D}` };
+}
+
+// ---- owner 答过的事 ----
+/** owner 定了 finding、答了提问：照答复做，做完记下做了什么（不记，等他答的执行者醒来看到空清单会当做完了） */
+export function ownerAnsweredCard(D, items) {
+  const ids = items.map(x => x.id).join(',');
+  return { kind: 'owner_answered', demand: D, ids: items.map(x => x.id), title: `owner 答了 ${items.length} 件，照着做（${items.map(x => x.id).join('、')}）`,
+    detail: items.map(x => clip(`${x.id}「${x.what}」→ ${x.option ? `选了「${x.option}」；` : ''}原话：${x.quote}`, 240)),
+    note: `照 owner 的答复做（改用例、补测、改评审单、开运行……），做完记下做了什么：${ak(`plan follow ${D} --id ${ids} --note "<照答复做了什么>"`)}；答复的意思是什么都不用做，也照样记一句`,
+    read: `plan/${D}` };
+}
+
 // ---- 阻塞项 ----
 // 待提的先 --raise（缺解锁条件 / 复盘的 --raise 会拒，先 --set 补）；已提的等回答。
 // 待提的不带 question：要交给用户的是 --raise 的输出（它按「要你定 / 我自己的」分好栏），两样都给会让执行者转述两遍。
@@ -201,6 +278,7 @@ export function blockerCard(D, b, ids = [b.id]) {
       : `${b.id} ${raised ? '已提给用户，等答复' : '卡住了，还没提给用户'}：${b.case}/${b.expect}`,
     ...(raised ? { question: clip(b.ask?.question || b.unlock || b.text || '卡住了', 300),
       ...(b.ask?.why ? { why: clip(b.ask.why, 300) } : {}),
+      ...(b.ask?.not_mine ? { not_mine: clip(b.ask.not_mine, 200) } : {}),
       ...(b.ask?.options?.length ? { options: b.ask.options.map((o, i) => `${i + 1}. ${o.label} => ${o.effect}`) } : {}),
       ...(b.ask?.recommend ? { recommend: clip(b.ask.recommend, 200) } : {}) } : {}),
     note: raised
@@ -254,15 +332,22 @@ export function roundStaleCard(D, last, moved) {
 
 // ---- 运行 ----
 // left：还没测上的断言（next.mjs untested）；ran：这条用例跑过 —— 那些断言的旧结论被轮次重置了，要开新运行
-export function runNeededCard(D, name, exists, surface, left = [], ran = false) {
+export function runNeededCard(D, name, exists, surface, left = [], ran = false, envBatch = null) {
   const reset = left.filter(e => e.source === 'reset'), never = left.filter(e => e.source !== 'reset');
   const why = [...new Set(reset.map(e => `${e.round}：${e.why || '未写原因'}`))];
+  const batchLine = envBatch
+    ? `环境批次 ${envBatch.id}/${envBatch.total_batches}（${envBatch.label}，同批 ${envBatch.size} 条${envBatch.switch_diff?.length ? `；切自当前环境：${envBatch.switch_diff.slice(0, 3).join('、')}` : '；与当前环境一致'}；可用 acceptkit batch ${D} --open ${envBatch.id} 批量开跑）`
+    : null;
+  const detail = [
+    ...(never.length ? [`从没测过：${never.map(e => e.id).join(' ')}`] : []),
+    ...(reset.length ? [`轮次重置了旧结论：${reset.map(e => e.id).join(' ')}（${why.join('；')}）`] : []),
+    ...(batchLine ? [batchLine] : []),
+  ];
   return { kind: 'run_needed', demand: D, case: name,
     title: ran ? `用例 ${name} 有 ${left.length} 条断言没测上，要开新运行` : `用例 ${name} 还没开跑${left.length ? `（${left.length} 条断言）` : ''}`,
-    ...(left.length ? { expects: left.map(e => e.id), detail: [
-      ...(never.length ? [`从没测过：${never.map(e => e.id).join(' ')}`] : []),
-      ...(reset.length ? [`轮次重置了旧结论：${reset.map(e => e.id).join(' ')}（${why.join('；')}）`] : []),
-    ] } : {}),
+    ...(left.length ? { expects: left.map(e => e.id) } : {}),
+    ...(detail.length ? { detail } : {}),
+    ...(envBatch ? { env_batch: envBatch } : {}),
     note: exists ? ak(`run ${name} --demand ${D}`)
       : `用例文件还不存在：${ak(`new ${name} --demand ${D} --surface ${surface || '<S>'} --platform …`)}，写好后 ${ak(`run ${name} --demand ${D}`)}`,
     read: `case/${name}` };
@@ -322,6 +407,20 @@ export function expectTodoCard(run, e, answer = null) {
     note: e.observe ? ak(`observe ${run} --expect ${e.id}`)
       : `这条没有观测规格，只能手记：${ak(`record ${run} --expect ${e.id} --status pass|fail|blocked --evidence <证据> --quote "<证据原文片段>"`)}`,
     read: `run/${run}/${e.id}` };
+}
+/** 前提与环境没核完：逐条在设备上读回、留证据（core/pre-check.mjs）。这几条断言等核完再判 */
+export function preDueCard(run, due, held = [], contam = []) {
+  const contamLines = contam.length ? [`⚠️ 检测到设备跨会话/跨运行改动：${contam.slice(0, 3).join('；')}`] : [];
+  const hasAuto = due.some(d => d.kind === 'override' || d.kind === 'pin' || d.kind === 'base' || d.kind === 'cfg');
+  return { kind: 'pre_due', run, items: due.map(d => d.key), title: `先核前提与环境：${due.length} 项还没在设备上确认${held.length ? `（${held.join('、')} 等核完再判）` : ''}`,
+    detail: [
+      ...contamLines,
+      ...due.slice(0, 12).map(d => clip(`${d.key} ${d.text} —— ${d.how}${d.why === 'failed' ? `；上次核：不成立（${d.actual || ''}）` : d.why === 'stale' ? (d.contaminated_by ? '；设备被外部改动过，已失效' : '；上次核过，已失效') : ''}`, 220)),
+    ],
+    note: (hasAuto ? `批量核：${ak(`pre ${run} --evidence <综合诊断文件> --all`)} 或 ${ak(`pre ${run} --check`)}；` : '')
+      + `逐项核：${ak(`pre ${run} --item <序号> | --pin <名> | --base <id> | --cfg <集:项> | --override <路径> --evidence <文件> [--quote "<读到的原文>"]`)}；`
+      + `不成立就先把环境弄对，弄不对：${ak(`pre ${run} --item <序号> --fail --actual "<实际是什么>"`)}，断言记 blocked。用户答复了阻塞项不等于前提成立`,
+    read: `run/${run}` };
 }
 export function rejectedCard(run, it) {
   const scope = it.scope;
@@ -394,6 +493,16 @@ export function evidenceGapCard(run, ids, gaps, nonUi = {}) {
 }
 export function reportDueCard(run) {
   return { kind: 'report_due', run, title: `运行 ${run} 的断言都有结论、证据都审过`, note: ak(`report ${run}`), read: `run/${run}` };
+}
+export function observeUpgradeCard(D, run, caseName, ids) {
+  return { kind: 'observe_upgrade_due', demand: D, run, case: caseName, expects: ids,
+    title: `${caseName} 有 ${ids.length} 条断言本轮手记通过、待升级机判（${ids.join(' ')}）`,
+    detail: [
+      '这几条记 pass 时标了 --why-manual no_recipe_yet（暂时没写 observe 配方）；不阻塞出报告，但下轮回归还会重复手记',
+      `按刚才走通的取证办法沉淀成配方：${ak('ops set <op> --platform <P> --how …')}，写进用例 ${caseName} 的 observe，再 ${ak(`plan recheck ${D} --case ${caseName} --why "手记升级为 observe 机判"`)}`,
+      `如果确认客观无法机判：${ak(`record ${run} --expect ${ids[0]} --status pass --why-manual inherently_manual`)}`,
+    ],
+    note: ak(`clarify ${caseName} --json`), read: `case/${caseName}` };
 }
 export function stalledCard(run, hours) {
   return { kind: 'stalled', run, title: `运行 ${run} 已经 ${hours} 小时没有动静，还有没做完的`,
@@ -492,6 +601,57 @@ export function reviewPackCard(p) {
   return { kind: 'review_pack', count: p.packets.length, title: `盲审包 ${p.packets.length} 份（新写 ${p.made} · 命中缓存 ${p.cached}）`,
     index: p.index, packets: p.packets.slice(0, 20), ...(p.packets.length > 20 ? { more: p.packets.length - 20 } : {}),
     note: `把包交给新上下文的子 agent，只看包下结论；结论每行 {"run","key","verdict","note"} 写进 jsonl，原样 ${ak('reviewq --apply <文件> --by blind')}` };
+}
+
+export function handoverDueCard(D, oldD, cases, { autoPeer = false } = {}) {
+  const zeroHint = !cases.length
+    ? `${ak(`demand handover ${oldD} --for ${D} --finish --why "旧需求无剩余未承接用例，自动收口归档"`)}`
+    : `${ak(`demand handover ${oldD} --for ${D} --case ${cases[0]} --action carried|retired|dropped [--target <新用例>] --why "<理由>"`)}`;
+  return {
+    kind: 'handover_due',
+    demand: D,
+    from: oldD,
+    cases,
+    title: autoPeer
+      ? (cases.length
+        ? `同 worktree 还有未收口的旧需求 ${oldD}（${cases.length} 条用例待对账：${cases.slice(0, 4).join('、')}${cases.length > 4 ? ' 等' : ''}）`
+        : `同 worktree 的旧需求 ${oldD} 已无未承接用例，收口归档`)
+      : `接替 ${oldD} 还有 ${cases.length} 条旧用例未交代去向（${cases.slice(0, 4).join('、')}${cases.length > 4 ? ' 等' : ''}）`,
+    detail: cases.length
+      ? [
+          ...cases.map(c => `${c} → 选一项：carried（已被 ${D} 哪条用例承接）/ retired（过时退役）/ dropped（明确不再验，仅此项需问 owner）`),
+          '全部落账且无未批准的 dropped 时，工具会自动把旧需求收口为「已由本需求接替」，全程无需打扰 owner',
+        ]
+      : ['执行完成即可自动把旧需求归档为 superseded，无需打扰 owner'],
+    note: zeroHint,
+    read: `plan/${oldD}`,
+  };
+}
+
+export function handoverDropAttentionCard(D, oldD, drops) {
+  const names = drops.map(d => d.case);
+  const answer = drops.map(d => answerItem(
+    `handover_drop:${oldD}:${d.case}`,
+    `旧需求 ${oldD} 的用例「${d.case}」在 ${D} 中未承接，是否同意放弃？`,
+    ['demand', 'handover', oldD, '--for', D, '--case', d.case],
+    [
+      { label: '同意放弃（缩范围并归档旧用例）', effect: '确认不再测这条旧用例；所有旧用例确认完后自动归档旧需求', args: ['--confirm-drop'] },
+      { label: '不能放弃（退回执行者补进当前需求）', effect: '撤回放弃，执行者把对应验证补进当前需求或重新对账', args: ['--reject-drop'] },
+    ],
+    { pick: 'required', context: `来自同 worktree 旧需求 ${oldD} 的覆盖对账。差异依据：${d.why || '未填理由'}` },
+  ));
+  return {
+    kind: 'attention',
+    subject: 'handover_drop',
+    demand: D,
+    from: oldD,
+    cases: names,
+    title: `旧需求 ${oldD} 有 ${drops.length} 条用例在本需求未承接（${names.slice(0, 3).join('、')}${names.length > 3 ? ' 等' : ''}），请确认是否放弃`,
+    question: drops.map(d => `· ${oldD}/${d.case}：执行者建议放弃（${d.why}）—— 同意放弃，还是补进 ${D}？`).join('\n'),
+    note: `把差异交给 owner 拍板；同意后工具自动收口 ${oldD}`,
+    on_reply: reply('demand_handover', `demand handover ${oldD} --for ${D} --case ${drops[0].case} --confirm-drop --by "<owner>" --quote "<原话>"`),
+    answer,
+  };
 }
 
 /** 文本模式：编号清单。空清单的那句话是循环的停止条件（docs/002-protocol.md 第二节）。 */

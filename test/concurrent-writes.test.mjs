@@ -49,3 +49,21 @@ test('设备租约：一个进程写回不抹掉另一个进程刚占的机器�
   delete a3['emulator-5554']; A.saveLeases(root, a3);          // A 想放掉的是旧主人那条：不动新主人的
   assert.equal(B.loadLeases(root)['emulator-5554'].run, 'r4');
 });
+
+test('占用换主 / 放掉都记进设备账本（谁放的查得到）', async () => {
+  const { loadLeases, saveLeases } = await import('../core/store/db.mjs');
+  const { mkdtempSync: mk, readFileSync: rf, mkdirSync: md, writeFileSync: wf } = await import('node:fs');
+  const { join: j } = await import('node:path');
+  const { tmpdir: td } = await import('node:os');
+  const dir = mk(j(td(), 'acceptkit-leaselog-'));
+  for (const d of ['cases', 'runs', 'state']) md(j(dir, d), { recursive: true });
+  wf(j(dir, 'acceptkit.project.json'), JSON.stringify({ name: 'demo' }));
+  const log = j(dir, 'ops.jsonl');
+  process.env.ACCEPTKIT_DEVICE_OPS = log;
+  try {
+    const m = loadLeases(dir); m['SIM-1'] = { run: 'r1', holder: 'h', since: new Date().toISOString() }; saveLeases(dir, m);
+    const n = loadLeases(dir); delete n['SIM-1']; saveLeases(dir, n);
+    const rows = rf(log, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.deepEqual(rows.map(r => [r.device, r.from_run, r.to_run]), [['SIM-1', null, 'r1'], ['SIM-1', 'r1', null]]);
+  } finally { delete process.env.ACCEPTKIT_DEVICE_OPS; }
+});

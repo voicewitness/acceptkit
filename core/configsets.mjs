@@ -11,6 +11,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const ITEM_KINDS = { mock: '只 mock 全局信号', env: '真实环境的选择' };
+export const ITEM_COSTS = { heavy: '重切换（装包/换构建等）', medium: '中切换（切账号/租户/模式等）', light: '轻切换（内存开关等）' };
 const ID = /^[a-z0-9][a-z0-9-]*$/;
 const path = root => join(root, 'ops', 'configs.json');
 export const loadConfigSets = root => { try { return JSON.parse(readFileSync(path(root), 'utf8')).configs || {}; } catch { return {}; } };
@@ -24,6 +25,8 @@ export function configSetProblems(id, s) {
     if (!it.key) out.push('每项要写 key');
     if (!ITEM_KINDS[it.kind]) out.push(`「${it.key}」的 kind 只能是 ${Object.keys(ITEM_KINDS).join(' / ')}`);
     if (it.kind === 'mock' && !String(it.why || '').trim()) out.push(`「${it.key}」是 mock 的全局信号，要写 why（为什么不用真值）`);
+    if (it.cost && !ITEM_COSTS[it.cost]) out.push(`「${it.key}」的 cost 只能是 ${Object.keys(ITEM_COSTS).join(' / ')}`);
+    if (it.match) { try { new RegExp(it.match); } catch (e) { out.push(`「${it.key}」的 match 不是合法正则：${e.message}`); } }
   }
   return out;
 }
@@ -42,6 +45,13 @@ export function writeConfigSet(root, id, { title, items = [], replace = false })
   return next;
 }
 
+/** 删一份配置集（调用方先确认没有用例引用） */
+export function removeConfigSet(root, id) {
+  const all = loadConfigSets(root); if (!all[id]) throw new Error(`没有配置集 ${id}`);
+  delete all[id];
+  writeFileSync(path(root), JSON.stringify({ _why: '配置集：一组用例跑之前被测端要处在什么配置下。用例 / 节点写 config: [id] 引用', configs: all }, null, 2) + '\n');
+}
+
 /** 一个节点生效的配置：从用例到这一步，沿路的 config 合起来（后写的同 key 覆盖前面的） */
 export function effectiveConfig(sets, chainConfigs) {
   const m = new Map(), from = [];
@@ -58,6 +68,42 @@ export function chainConfigIds(caseConfig, nodes) {
     for (const id of ids.add) if (!out.includes(id)) out.push(id);
   }
   return out;
+}
+/** 查用例里某条断言所在的节点链，返回沿链生效的配置集 id 列表（找不到返回用例级 config） */
+export function expectConfigChain(c, expectId) {
+  let found = null;
+  const walk = (ns, anc) => {
+    for (const n of ns || []) {
+      const chain = [...anc, n];
+      if ((n.expect || []).some(e => e.id === expectId)) { found = chain; return; }
+      walk(n.children, chain);
+      if (found) return;
+    }
+  };
+  walk(c?.tree, []);
+  return found ? chainConfigIds(c?.config, found) : [...new Set([].concat(c?.config || []))];
+}
+/** 按生效配置集签名把用例里的断言分成若干「环境支」（单配置用例 1 支，正反两臂等多配置用例多支） */
+export function caseConfigBranches(c) {
+  const groups = new Map();
+  const walk = (ns, anc) => {
+    for (const n of ns || []) {
+      const chain = [...anc, n];
+      const ids = chainConfigIds(c?.config, chain);
+      const sig = ids.join(',');
+      for (const e of n.expect || []) {
+        if (!groups.has(sig)) groups.set(sig, { sig, configIds: ids, expects: [] });
+        groups.get(sig).expects.push({ id: e.id, role: e.role || null });
+      }
+      walk(n.children, chain);
+    }
+  };
+  walk(c?.tree, []);
+  if (!groups.size) {
+    const ids = [...new Set([].concat(c?.config || []))];
+    return [{ sig: ids.join(','), configIds: ids, expects: [] }];
+  }
+  return [...groups.values()];
 }
 /** 两份配置差在哪：只列不同的项（看两组用例为什么结果不一样，先看这个） */
 export function configDiff(a, b) {

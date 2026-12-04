@@ -240,3 +240,113 @@ test('节点迁移：group → kind，分配稳定 nid，可重复执行', async
   const ids = [c.tree[0].nid, c.tree[0].children[0].nid, c.tree[1].nid]; assert.equal(new Set(ids).size, 3);
   assert.equal(migrateCase(c), 0);
 });
+
+test('Q06：动作词后面跟着「埋点 / 事件」是事件名，不算危险动作；真发布要标 danger', () => {
+  const mk = op => ({ case: 'x', tree: [{ op, expect: [{ id: 'E1', assert: '看到结果', judge: 'human' }] }] });
+  const q06 = c => checkCase(c).filter(f => f.rule === 'Q06');
+  assert.equal(q06(mk('发一条 publish 埋点（只差 S0）')).length, 0);
+  assert.equal(q06(mk('之后没有 publish事件')).length, 0);
+  assert.equal(q06(mk('点击「Post」发布')).length, 1);
+  const c = mk('点击「Post」发布'); c.tree[0].danger = { kind: 'publish', confirm: '执行者自己：只发给自己可见' };
+  assert.equal(q06(c).length, 0);
+});
+
+test('Q32 / Q34 是接受风险类：豁免只写 why 不算，要 owner 原话（by + quote）', () => {
+  const c = { case: 'x', tree: [{ op: '发一条事件', input: { from: 'injected', why: '造不出' }, expect: [{ id: 'E1', assert: '走 T', judge: 'human', human_why: '示例' }] }] };
+  const q32 = x => checkCase(x, { ops: {} }).filter(f => f.rule === 'Q32');
+  assert.equal(q32(c)[0].waived, undefined);
+  c.quality_waive = [{ rule: 'Q32', why: '执行者觉得可以' }];
+  assert.equal(q32(c)[0].waived, undefined, '只有 why 盖不掉');
+  c.quality_waive = [{ rule: 'Q32', why: '真实场景造不出', by: 'owner', quote: '不需要真的走业务的场景' }];
+  assert.equal(q32(c)[0].waived, '真实场景造不出');
+  assert.equal(q32(c)[0].waived_quote, '不需要真的走业务的场景');
+});
+
+test('Q06：否定说法（不发布 / 没有 publish / 不该去平台发布）不算要做的危险动作', () => {
+  const mk = op => ({ case: 'x', tree: [{ op, expect: [{ id: 'E1', assert: '看到结果', judge: 'human' }] }] });
+  const q06 = c => checkCase(c).filter(f => f.rule === 'Q06');
+  assert.equal(q06(mk('在拍摄页退出并选放弃，不发布')).length, 0);
+  assert.equal(q06(mk('有拍摄类事件但之后没有 publish')).length, 0);
+  assert.equal(q06(mk('平台上没有、也不该为验收去平台发布')).length, 0);
+  assert.equal(q06(mk('先不发布，再点「Post」发布')).length, 1, '后面还有一处真发布');
+});
+
+test('Q41：步骤上写的参数没交给操作（操作一次跑完一整批）要拦；用上了、或内置执行器的不拦', () => {
+  const ops = {
+    batch: { title: '一批输入各决策一次', platforms: { android: { exec: 'shell', steps: [{ do: '跑全部输入', cmd: 'run-all.sh {param.serial}' }] } } },
+    one: { title: '一组输入交一个入口', platforms: { android: { exec: 'shell', steps: [{ do: '跑一次', cmd: 'run-one.sh {param.serial} {param.input} {param.route}' }] } } },
+    tap: { title: '点按钮', platforms: { android: { exec: 'ui', how: '按文字点' } } },
+  };
+  const q = tree => checkCase({ case: 'c', title: 't', platform: 'android', tree }, { ops, cfgSets: SETS }).filter(f => f.rule === 'Q41');
+  const hit = q([{ op: '把 I1 交契约面', op_id: 'batch', params: { serial: 'x', input: 'I1', route: 'face' }, expect: [] }]);
+  assert.equal(hit.length, 1); assert.match(hit[0].msg, /input、route 没交给操作 batch/);
+  assert.equal(q([{ op: '把 I1 交契约面', op_id: 'one', params: { serial: 'x', input: 'I1', route: 'face' }, expect: [] }]).length, 0);
+  assert.equal(q([{ op: '点「发送」', op_id: 'tap', params: { text: '发送' }, expect: [] }]).length, 0);
+});
+
+test('Q42：结论只靠注入证实要拦，用例里别的真实断言替不了；有一条真实的就过', () => {
+  const ops = { boot: { title: '冷启动', input: 'real', human: ['冷启动 app'] }, feed: { title: '往判定入口喂事件', input: 'injected', human: ['喂事件'] }, tap: { title: '点 Shop', input: 'real', human: ['点首页「Shop」'] } };
+  const mk = proved => ({ case: 'c', title: 't', platform: 'ios',
+    tree: [{ op: '冷启动', op_id: 'boot', expect: [{ id: 'D0', assert: '诊断通道可用', observe: { op: 'x' } }] },
+      { op: '喂事件', op_id: 'feed', expect: [{ id: 'D2', assert: '规则命中', observe: { op: 'x' } }] },
+      { op: '点 Shop', op_id: 'tap', expect: [{ id: 'D3', assert: '真实点击后规则命中', observe: { op: 'x' } }] }],
+    claims: [{ text: '我们的规则能区分命中与不命中', proved_by: proved }] });
+  const q = c => checkCase(c, { ops, cfgSets: SETS }).filter(f => f.rule === 'Q42');
+  assert.equal(q(mk(['D2'])).length, 1, '只靠注入的结论拦下（D0 是真实的也不算数）');
+  assert.equal(q(mk(['D2', 'D3'])).length, 0, '有一条真实触发的就过');
+});
+
+test('Q43：分组下没有步骤只挂预期要拦；分组名以编号开头要拦；装了步骤的分组不拦', () => {
+  const q = tree => checkCase({ case: 'c', title: 't', platform: 'ios', tree }, { ops: {}, cfgSets: SETS }).filter(f => f.rule === 'Q43');
+  const hits = q([{ op: '发出 14 条埋点', expect: [], children: [{ op: 'C2 反向与边界', kind: 'group', expect: [{ id: 'C2A', assert: '复位后单独发布不命中' }] }] }]);
+  assert.equal(hits.length, 2); assert.match(hits.map(h => h.msg).join(' '), /没有步骤[\s\S]*编号「C2」/);
+  assert.equal(q([{ op: '先进拍摄页再发布', kind: 'group', children: [{ op: '进拍摄页', expect: [] }, { op: '发布', expect: [{ id: 'A', assert: '命中' }] }] }]).length, 0);
+});
+
+test('Q44：一步写进多个输入值、预期笼统一条要拦；逐个写出 key 的、共用的环境开关不拦', () => {
+  const sets = { six: { title: 't', items: [{ key: 'alpha_switch_one', value: '1', kind: 'mock' }, { key: 'beta_switch_two', value: '1', kind: 'mock' }, { key: 'gamma_switch_three', value: '1', kind: 'mock' }] },
+    env: { title: 't', items: [{ key: 'env_gate_one', value: '1', kind: 'mock' }, { key: 'env_gate_two', value: '1', kind: 'mock' }] } };
+  const q = tree => checkCase({ case: 'c', title: 't', platform: 'ios', tree }, { ops: {}, cfgSets: sets }).filter(f => f.rule === 'Q44');
+  const step = (config, expect) => ({ op: '冷启动 App', config, expect });
+  assert.match(q([step(['six'], [{ id: 'W1', assert: '3 个开关都换成写入的值' }])])[0].msg, /写了 3 个输入值，3 个没在这一步的预期里出现/);
+  assert.equal(q([step(['six'], [{ id: 'W1', assert: '页上 alpha_switch_one、beta_switch_two、gamma_switch_three 三行都是 1' }])]).length, 0, '预期里逐个写出 key 不拦');
+  assert.equal(q([step(['six'], ['W1', 'W2', 'W3'].map(id => ({ id, assert: '换成写入的值' })))]).length, 0, '每个值一条预期不拦');
+  assert.equal(q([step(['env'], [{ id: 'E1', assert: '页面打开' }]), step(['env'], [{ id: 'E2', assert: '页面打开' }])]).length, 0, '多处共用的环境开关不算这一步的输入');
+});
+
+test('configset rm：还有用例引用不删，没人用了才删', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'acceptkit-test-')), proj = join(dir, 'p');
+  for (const d of ['cases', 'runs', 'state', 'knowledge', 'ops']) mkdirSync(join(proj, d), { recursive: true });
+  writeFileSync(join(proj, 'acceptkit.project.json'), JSON.stringify({ name: 't', gate: { allow: [] } }));
+  const BIN = join(resolve(dirname(fileURLToPath(import.meta.url)), '..'), 'bin', 'acceptkit.mjs');
+  const ak = (...a) => spawnSync(process.execPath, [BIN, ...a], { cwd: proj, encoding: 'utf8', env: { ...process.env, ACCEPTKIT_PROJECT: proj, HOME: dir } });
+  for (const id of ['old-set', 'free-set']) assert.equal(ak('configset', 'set', id, '--title', 't', '--item', 'some_key=1', '--kind', 'env').status, 0);
+  writeFileSync(join(proj, 'cases', 'c1.case.json'), JSON.stringify({ case: 'c1', title: 't', platform: 'web', tree: [{ op: '打开首页', config: ['old-set'] }] }));
+  const r = ak('configset', 'rm', 'old-set'); assert.notEqual(r.status, 0); assert.match(r.stderr, /还被 1 条用例引用：c1/);
+  assert.equal(ak('configset', 'rm', 'free-set').status, 0);
+  assert.equal(JSON.parse(readFileSync(join(proj, 'ops', 'configs.json'), 'utf8')).configs['free-set'], undefined);
+});
+
+test('Q45：观测读注入那一步自己写下的回执要拦；连设备读的、读从设备抓下来的日志不拦', () => {
+  const ops = {
+    'read-result': { kind: 'observe', platforms: { ios: { exec: 'shell', steps: [{ cmd: 'python3 read.py --file {outdir}/injection-results.json --labels {param.labels}' }] } } },
+    'read-device': { kind: 'observe', platforms: { ios: { exec: 'shell', steps: [{ cmd: 'tool read --udid {udid} --out {outdir}/obs.txt' }] } } },
+  };
+  ops.inject = { kind: 'act', input: 'injected', platforms: { ios: { exec: 'shell', steps: [{ cmd: 'python3 inject.py --udid {udid} --out {outdir}/injection-results.json' }] } } };
+  ops['capture-log'] = { kind: 'act', input: 'real', platforms: { ios: { exec: 'shell', steps: [{ cmd: 'log stream --udid {udid} > {outdir}/device.log' }] } } };
+  ops['read-log'] = { kind: 'observe', platforms: { ios: { exec: 'shell', steps: [{ cmd: 'grep x {outdir}/device.log' }] } } };
+  const c = op => ({ case: 'c', title: 't', platform: 'ios', tree: [{ op: '注入', op_id: 'inject' }, { op: '抓日志', op_id: 'capture-log' }, { op: '冷启动', expect: [{ id: 'E1', assert: '命中', observe: { op, checks: [{ pick: 'read.a', predicate: { eq: 'x' } }] } }] }] });
+  const q = op => checkCase(c(op), { ops, cfgSets: SETS }).filter(f => f.rule === 'Q45');
+  assert.match(q('read-result')[0].msg, /读的是注入那一步自己写下的回执 injection-results\.json/);
+  assert.equal(q('read-device').length, 0, '连设备读的不拦');
+  assert.equal(q('read-log').length, 0, '读从设备抓下来的日志不拦');
+});
+
+test('Q37：把内容推给说明 / 原文的步骤、步骤或说明里是代码调用链，都算没写步骤', () => {
+  const c = { case: 'c', title: 't', platform: 'android', tree: [
+    { kind: 'group', op: '真实路径', note: '生产调用方：Lcom/example/ui/Foo;->startActivity(*) -> Lcom/example/router/Route;->open(I)', children: [
+      { op: '照路径原文在界面上操作（见说明）', note: '路径原文：open any profile', expect: [{ id: 'E1', assert: '命中', see: ['进入「我」页，看「关注」这一行'] }] }] }] };
+  const msgs = checkCase(c, { ops: {}, cfgSets: SETS }).filter(f => f.rule === 'Q37').map(f => f.msg).join('\n');
+  assert.match(msgs, /把要做的事推给了说明 \/ 原文：先 acceptkit consult c --node/);
+  assert.match(msgs, /分组 n1 的标题或说明里是代码调用链/);
+});

@@ -17,10 +17,20 @@ const DEMAND = str('需求 id，如 D1');
 export const COMMANDS = [
   { name: 'next',
     description: '这个需求还剩什么：工具从磁盘上的记录推出卡片，按顺序列出。每一轮先调它，取第一张你能做的卡片照 note 做，做完再调。'
-      + '只剩 attention 卡片时把 question 原样交给用户，停下等回答；用户回了，先照那张卡片的 on_reply 记下原话（一句话回了几张就记几张），再调 next；清单为空时报告都出完了（要出报告的会是 report_due 卡片），用 link 把报告地址给用户。别自己记「做到哪了」。',
-    input_schema: obj(['demand'], { demand: DEMAND }),
-    argv: 'acceptkit next {demand} --json',
+      + '在绑定了需求的 git worktree 里可以直接省略 demand 参数，工具会自动定位当前活跃需求。'
+      + '只剩 attention 卡片时把 question 原样交给用户，再调 wait 等他在看板上答（能放后台就放后台），然后停下；用户在聊天里回了，先照那张卡片的 on_reply 记下原话（一句话回了几张就记几张），再调 next；清单为空时报告都出完了（要出报告的会是 report_due 卡片），用 link 把报告地址给用户。别自己记「做到哪了」。',
+    input_schema: obj([], { demand: DEMAND }),
+    argv: 'acceptkit next [{demand}] --json',
     returns: '{demand, cards:[卡片]}；卡片的 kind 见 cards' },
+
+  { name: 'wait',
+    description: '只剩 attention 卡片、问题已经原样交给用户之后调：等 owner 在看板上答，答完出现你能做的卡片才返回。'
+      + '宿主能在后台跑命令、命令结束时叫醒你的（例：Claude Code 的 run_in_background），放后台跑再停下；不能的就前台跑，timeout 别超过宿主给一条命令的时限。'
+      + '返回后照 next 的规则接着做（看板上的答复工具已经记下了，不用再跑 on_reply）；woke=timeout 还没人答，要接着等就再调一次。'
+      + '用户在聊天里回了，照常先跑 on_reply 再做，不用管还挂着的 wait：同一需求新起一个会顶掉旧的。还有你能做的卡片时它立刻返回，别拿它代替 next。',
+    input_schema: obj(['demand'], { demand: DEMAND, timeout: int('最多等几秒，缺省 1800，上限 21600') }),
+    argv: 'acceptkit wait {demand} [--timeout {timeout}] --json',
+    returns: '{demand, woke: ready|answered|timeout|replaced, answered:[看板上答掉的标题], cards:[卡片]}' },
 
   { name: 'device_acquire',
     description: '给运行选一台设备并占上：平台、宿主、能力要求从用例推出，按「复用 → 启动」选。一个需求同一平台只用一台：同需求别的运行占着的那台直接接过来；要第二台得 --parallel 给理由、工具核对。拿到 device 卡片后核对代码看不出的东西（登录的账号、页面能不能测），不对就 device_reject。'
@@ -158,8 +168,10 @@ export const COMMANDS = [
       'failure-of': str('说法里命中装置故障词时必填：subject = 被测物真的这样，apparatus = 取证手段自己坏了', { enum: ['subject', 'apparatus'] }),
       'allow-no-shot': str('status=fail 且确实拍不了 app 画面（如 app 起不来）：写为什么。pass 没有这个口子'),
       'allow-literal': str('读数确实是字面量时放行，写理由'),
+      'why-manual': str('手记原因：no_recipe_yet = 暂时没写机判配方（跑通后自动派生升级任务），inherently_manual = 客观无法机判', { enum: ['no_recipe_yet', 'inherently_manual'] }),
+      'not-mine': str('status=blocked 且命中项目/宿主 #executor-owns 自解规则，但按规则执行后仍卡在外部依赖时写清理由'),
     }),
-    argv: 'acceptkit record {run} --expect {expect} --status {status} [--actual {actual}] [--actual-file {actual-file}] [--evidence {evidence}...] [--quote {quote}...] [--reset-quotes] [--supersede {supersede}...] [--finding {finding}] [--build {build}] [--since {since}] [--blocked-kind {blocked-kind}] [--unlock {unlock}] [--failure-of {failure-of}] [--allow-no-shot {allow-no-shot}] [--allow-literal {allow-literal}] --json',
+    argv: 'acceptkit record {run} --expect {expect} --status {status} [--actual {actual}] [--actual-file {actual-file}] [--evidence {evidence}...] [--quote {quote}...] [--reset-quotes] [--supersede {supersede}...] [--finding {finding}] [--build {build}] [--since {since}] [--blocked-kind {blocked-kind}] [--unlock {unlock}] [--failure-of {failure-of}] [--allow-no-shot {allow-no-shot}] [--allow-literal {allow-literal}] [--why-manual {why-manual}] [--not-mine {not-mine}] --json',
     returns: 'expect 卡片（这条断言现在的完整状态）' },
 
   { name: 'record_step',
@@ -186,9 +198,10 @@ export const COMMANDS = [
       plan: str('需求：打包评审单里的全部用例'),
       case: str('或者指定用例，逗号分隔'),
       changed: { type: 'boolean', description: '只打包没盲审过或内容变了的项' },
+      only: str('只打包这几维，逗号分隔，如 R1,E1（改了不进指纹的东西、只要重审那一维时用）'),
       limit: { type: 'integer', description: '最多几条用例' },
     }),
-    argv: 'acceptkit assess --pack [--plan {plan}] [--case {case}] [--changed] [--limit {limit}] --json',
+    argv: 'acceptkit assess --pack [--plan {plan}] [--case {case}] [--changed] [--only {only}] [--limit {limit}] --json',
     returns: '评审包 { card, rubric, how, cases: [{ case, facts, signals, items: [{ key, dim, at, cap, cap_facts, signals, fp }] }] }' },
 
   { name: 'assess_apply',
@@ -280,10 +293,12 @@ export const COMMANDS = [
       why: str('读懂这条要知道的那一件事，用人话讲'),
       option: list('选项，每项「做法 => 选它的后果」，至少两项（「不处理」也是一项）'),
       recommend: str('执行者推荐选哪个、为什么'),
+      'owner-reason': str('性质是用例 / 环境问题、但要 owner 定的原因（其余这类由执行者自己处理）', { enum: ['risk', 'scope', 'schedule', 'decided', 'quote'] }),
       decide: str('要 Owner 定什么，一句问句；新开时必填'),
       detail: str('技术细节：代码标识、断言原文、文件路径放这里'),
+      'not-mine': str('提问闸说这是你的活、但你确认只有 owner 能定时：写清为什么（会给 owner 看）'),
     }),
-    argv: 'acceptkit plan finding {demand} [--finding {finding}] [--what {what}] [--kind {kind}] [--impact {impact}] [--why {why}] [--option {option}...] [--recommend {recommend}] [--decide {decide}] [--detail {detail}] --json',
+    argv: 'acceptkit plan finding {demand} [--finding {finding}] [--what {what}] [--kind {kind}] [--impact {impact}] [--why {why}] [--option {option}...] [--recommend {recommend}] [--owner-reason {owner-reason}] [--decide {decide}] [--detail {detail}] [--not-mine {not-mine}] --json',
     returns: 'finding 卡片' },
 
   { name: 'plan_approve',
@@ -353,6 +368,69 @@ export const COMMANDS = [
     argv: 'acceptkit plan settle {demand} --finding {finding} [--kind {kind}] [--ref {ref}] [--evidence {evidence}] [--note {note}] [--undo] --json',
     returns: 'finding 卡片' },
 
+  { name: 'pre',
+    description: '本运行的前提与环境核对（pre_due 卡片）：核对用例 preconditions、provenance 被测物标识、项目 env.baseline 基线不变式、平台残留覆盖文件（override_files）与当前分支生效的配置集（configsets）。'
+      + '没核完 observe / record 不收 pass、fail（前置检查角色的断言除外）；核对 90 分钟内有效，换设备、重新占用或设备出现跨会话/跨运行改动都会立刻失效。'
+      + '支持 --evidence <综合诊断文件> --all 一次性批量核完无机判缺口的项，或 --check 自动在绑定设备上检查残留文件与基线命令。不带核对参数只列还要核什么。',
+    input_schema: obj(['run'], {
+      run: RUN,
+      item: int('用例第几条前提（从 0 数）'),
+      pin: str('被测物标识名（provenance 的 pins，如 build_md5）'),
+      base: str('项目基线环境不变式 id（acceptkit.project.json 的 env.baseline）'),
+      cfg: str('生效配置集项：<配置集>:<项名>（在用例里唯一时可只写项名）'),
+      override: str('残留覆盖文件路径（env.override_files / smoke.<p>.env.override_files）'),
+      expect: str('只按某条断言所在分支的生效配置筛选（多臂用例用）'),
+      evidence: str('本运行目录里的证据文件（读回设备状态的原始输出）'),
+      quote: str('证据里读到的原文片段（pin / 带 expect 或 match 的项 / cfg 可省略由工具自动匹配）'),
+      all: flag('配 --evidence：用同一份综合诊断证据文件一次性批量核完所有可机判项'),
+      check: flag('自动在已绑定设备上执行残留覆盖文件检查与声明了 check.cmd 的基线/前提检查并落盘证据'),
+      fail: flag('核了、不成立'),
+      actual: str('配 --fail：设备上实际是什么'),
+    }),
+    argv: 'acceptkit pre {run} [--item {item} | --pin {pin} | --base {base} | --cfg {cfg} | --override {override}] [--expect {expect}] [--evidence {evidence} [--quote {quote}] [--all] | --check | --fail --actual {actual}] --json',
+    returns: '{kind: pre, run, recorded?, matched?, unmatched?, manual?, checked?, contamination?, due:[还要核的]}' },
+
+  { name: 'plan_unexec',
+    description: '处理一条判了不可执行的用例（unexec_due 卡片）—— 你来定，不问 owner：用例的生成、升级、替代、退役都归你管。'
+      + 'keep 补得齐（补齐后 clarify --executable）；superseded 评审单里另一条已经验到同样的东西（这条退役，后面的需求不再复用）；drop 这次确实验不了（报告列为没覆盖）。补得齐就补，别为了省事移出。'
+      + '移出 / 替代会升评审单版本、不清批准，写进需求页「AI 自动改范围」，owner 看得到、可推翻。owner 自己在聊天里说了怎么办的，带 --by --quote 记成他的决定。',
+    input_schema: obj(['demand', 'case', 'choice', 'why'], {
+      demand: DEMAND, case: str('用例名'),
+      choice: str('怎么处理', { enum: ['keep', 'superseded', 'drop'] }),
+      'replaced-by': str('choice=superseded 必填：替代它的那条用例（要在这次的评审单里）'),
+      why: str('为什么这么处理（会写进需求页的改动记录）'),
+      by: str('只在 owner 本人说了怎么办时写：他的名字'), quote: str('配 --by：他的原话'),
+    }),
+    argv: 'acceptkit plan unexec {demand} --case {case} --choice {choice} [--replaced-by {replaced-by}] --why {why} [--by {by} --quote {quote}] --json',
+    returns: 'plan 卡片' },
+
+  { name: 'plan_follow',
+    description: '照 owner 的答复（定了的 finding、答了的提问）做完了：记下做了什么，owner_answered 卡片据此收掉。答复的意思是什么都不用做，也照样记一句。',
+    input_schema: obj(['demand', 'id', 'note'], {
+      demand: DEMAND,
+      id: str('照着做完的那几件，逗号隔开，如 F3,Q2'),
+      note: str('照答复做了什么（改了哪条用例、开了哪个运行……）'),
+    }),
+    argv: 'acceptkit plan follow {demand} --id {id} --note {note} --json',
+    returns: '{kind: followed, demand, ids, note}' },
+
+  { name: 'plan_uncovered',
+    description: '管理评审单上的结构化「未覆盖 / 稳定性边界」条目：不带写入参数时列出当前边界汇总；给 --surface + --what + --disposition 新增一条；给 --surface + --accept + --by + --quote 由 Owner 签字放行；给 --surface + --rm 删除一条。',
+    input_schema: obj(['demand'], {
+      demand: DEMAND,
+      surface: str('改动面 id，如 S1'),
+      what: str('具体没覆盖什么（一句人话）'),
+      disposition: str('处置去向：other_proof = 他处兜底（单测/关联MR/scope-audit），finding = 挂待拍板，capability_gap = 能力缺口，accepted_risk = Owner 签字放行', { enum: ['other_proof', 'finding', 'capability_gap', 'accepted_risk'] }),
+      ref: str('关联引用：other_proof 必填外部证明指针，finding 必填 Fxx'),
+      impact: str('最坏后果：这一处漏了会怎样'),
+      accept: str('把已有未覆盖条目 id（如 U1）升级为 accepted_risk（须配 --by 和 --quote）'),
+      rm: str('删除已有未覆盖条目 id（如 U1）'),
+      by: str('accepted_risk / --accept 的签字人（用户本人；写成执行者自己会被拒）'),
+      quote: str('签字放行的原话'),
+    }),
+    argv: 'acceptkit plan uncovered {demand} [--surface {surface}] [--what {what}] [--disposition {disposition}] [--ref {ref}] [--impact {impact}] [--accept {accept}] [--rm {rm}] [--by {by}] [--quote {quote}] --json',
+    returns: '稳定性边界汇总对象' },
+
   { name: 'blockers',
     description: '阻塞台账。record / observe 记 blocked 时自动登记；--raise 生成要交给用户的话并标记已提（原样交给用户）；用户回了 --ack；自己补上了能力 --resolve。断言后来记成 pass / fail / na 时，工具自动关掉它的阻塞，不用手动关。'
       + '有没提的阻塞时 report 出不来。不带动作参数时列出台账。',
@@ -367,6 +445,7 @@ export const COMMANDS = [
       'why-you': str('配 --set：执行者自己为什么解决不了'),
       option: list('配 --set：「做法 => 选它的后果」，至少两个'),
       recommend: str('配 --set：执行者推荐选哪个、为什么'),
+      'not-mine': str('配 --ask：提问闸说这是你的活、但你确认只有 owner 能定时：写清为什么（会给 owner 看）'),
       set: str('补写哪一条，如 B2；同一个问题卡住几条就 B2,B3 一次写'),
       unlock: str('配 --set：解锁条件'),
       'review-note': str('配 --set：评审时为什么没发现（capability 阻塞提之前必填）'),
@@ -376,8 +455,44 @@ export const COMMANDS = [
       'by-me': str('配 --resolve：做了什么、证据在哪'),
       backfill: str('把这个运行里没进台账的 blocked 补登记'),
     }),
-    argv: 'acceptkit blockers {demand} [--raise] [--ack {ack} --answer {answer} [--by {by}] [--source {source}]] [--set {set} [--unlock {unlock}] [--review-note {review-note}] [--kind {kind}] [--text {text}] [--ask {ask}] [--why-you {why-you}] [--option {option}...] [--recommend {recommend}]] [--resolve {resolve} --by-me {by-me}] [--backfill {backfill}] --json',
+    argv: 'acceptkit blockers {demand} [--raise] [--ack {ack} --answer {answer} [--by {by}] [--source {source}]] [--set {set} [--unlock {unlock}] [--review-note {review-note}] [--kind {kind}] [--text {text}] [--ask {ask}] [--why-you {why-you}] [--option {option}...] [--recommend {recommend}] [--not-mine {not-mine}]] [--resolve {resolve} --by-me {by-me}] [--backfill {backfill}] --json',
     returns: '--ack / --set / --resolve：blocker 卡片；--raise / --backfill / 列台账：{results:[blocker 卡片], message}，message 是要原样交给用户的话' },
+
+  { name: 'scope',
+    description: '写用例之前的研究：给一段代码改动（两个 commit 或一份 patch；怎么拿到 MR 的代码是宿主 agent 的事），列出要覆盖的代码清单（每个改动块落在哪个函数）和调用关系清单（谁在引用这些函数 / 常量，分生产 / 测试 / 工具）。'
+      + '结论存在项目数据目录，同一个文件版本、同一个 commit 的结果复用，不每次全仓跑。用例写 covers: [编号…] 声明自己覆盖哪几项；plan check 对账：用例没声明、编号不存在、生产代码改动没覆盖也没写不测理由，都拦。'
+      + '不带 --range / --patch 时列出清单和覆盖情况；--skip 记一项不测（理由列给 owner 看；有存活生产调用方的删段不许 skip，理由写着没有测试兜底的拒收）。'
+      + '有存活调用方的删段：工具按符号往上展开调用链，宿主认领入口、链路和真实触发它的稳定性用例（--chain）。登记的用例研究关联知识（scope know add，文档或只读查询命令）研究时必须读（--consult），每个删段记下用了哪条。',
+    input_schema: obj(['demand'], {
+      demand: str('需求编号'),
+      range: str('<base>..<head>（所有仓同一段），或 <仓名>=<base>..<head>（可给多个）'),
+      patch: str('一份 unified diff 文件（配 --repo 指一个仓）'),
+      repo: str('被测仓：<名>=<路径>，可给多个；不给用 round repos 登记的'),
+      also: str('参考仓：<名>=<路径>，只在里面找引用（被测代码的调用方常在宿主仓），不算改动；可给多个'),
+      skip: str('记为不测的编号，如 K3（配 --why）'),
+      unskip: str('撤回不测的编号（后来找到办法测了）'),
+      audit: str('删段五问：记答案的编号（配 --q）'), 'refs-path': str('找调用方只在这些路径里找（可给多个）'), 'no-refs': { type: 'boolean', description: '不找调用方' }, new: { type: 'boolean', description: '确认是另一件事：已有需求覆盖同一段改动也照样研究' }, timeout: str('每批找调用方的超时秒数（缺省 600）'), q: str('题号，如 1,3'), ok: { type: 'boolean', description: '这一问不受影响（配 --why）' }, risk: { type: 'boolean', description: '这一问会出事（配 --case --expect）' }, case: str('抓这一点的用例'), expect: str('抓这一点的预期'), defer: str('读代码判不了、交给评审单上哪条 finding 等 owner 定，如 F1（配 --why）'),
+      why: str('配 --skip：为什么不用测；配 --ok：为什么不受影响'),
+      by: str('谁定的'),
+      limit: { type: 'integer', description: '每个名字最多列几处引用（缺省 30）' },
+      depth: { type: 'integer', description: '有存活调用方的删段往上展开调用链几层（缺省 3，0 = 不展开）' },
+      evidence: str('配 --ok：兜住这一点的代码 <文件>:<行>，或证明它的运行 id（工具核对存在）'),
+      test: str('配 --skip：理由说靠单测兜底时，单测的 <文件>:<行>（工具核对存在）'),
+      chain: str('有存活调用方的删段：认领运行期链路的编号（配 --entry --path --case）'),
+      entry: str('配 --chain：真实入口（用户动作 / 系统事件）'),
+      path: str('配 --chain：入口 → … → 被删处'),
+      know: str('配 --chain：这一项用了哪条关联知识（可给多个）'),
+      'no-know': str('配 --chain：登记了关联知识、这一项用不上的理由'),
+      consult: str('读一份登记的关联知识（配 --var 填占位符）'),
+      var: str('配 --consult：占位符的值 名=值，可给多个'),
+      id: str('scope know add：关联知识的名字'),
+      doc: str('scope know add：文档路径'),
+      cmd: str('scope know add：只读查询命令，可带 {名字} 占位符'),
+      note: str('scope know add：这份知识能回答什么'),
+      user: { type: 'boolean', description: 'scope know add / rm：登记在本机（~/.config/acceptkit），不进项目' },
+    }),
+    argv: 'acceptkit scope {demand} [--range {range}] [--patch {patch}] [--repo {repo}] [--also {also}] [--skip {skip} --why {why}] [--unskip {unskip}] [--audit {audit} --q {q} [--ok] [--risk] [--case {case}] [--expect {expect}] [--defer {defer}]] [--refs-path {refs-path}] [--no-refs] [--new] [--timeout {timeout}] [--by {by}] [--limit {limit}] [--depth {depth}] [--evidence {evidence}] [--test {test}] [--chain {chain} --entry {entry} --path {path}] [--know {know}] [--no-know {no-know}] [--consult {consult}] [--var {var}] [--id {id}] [--doc {doc}] [--cmd {cmd}] [--note {note}] [--user] --json',
+    returns: '--range / --patch：scope 卡片（items / prod / graph / notes / file / note；有存活调用方的删段 chains + chain_note；登记了关联知识 knowledge）；--skip：scope_skip；--chain：scope_chain；--consult：scope_consult（file / excerpt）；scope know list|add|rm：scope_knowledge*；不带：scope_coverage（errs / warns / table）' },
 
   { name: 'consult',
     description: '一条断言拿不出证据（evidence_gap 缺读值截图 / 不知道去哪看，或 blocked 造不出输入）时，按通识标准问清业务知识：'
@@ -412,7 +527,7 @@ export const COMMANDS = [
 
   { name: 'configset',
     description: '配置集：一组用例跑之前被测端要处在什么配置下（开关、AB / 下发值、mock 的全局信号、账号、地区、包）。有名字、能复用，用例或某一支节点写 config: [<id>] 引用。'
-      + '每项说清是 mock（只 mock 全局信号，要写 why）还是 env（真实环境的选择）。set 新增 / 改（按项名合并），show 看，diff 看两份差在哪',
+      + '每项说清是 mock（只 mock 全局信号，要写 why）还是 env（真实环境的选择），可选 --cost 标注切换代价档位（heavy/medium/light）、--match 标注诊断输出匹配正则、--override-file 声明允许使用的覆盖文件。set 新增 / 改（按项名合并），show 看，diff 看两份差在哪',
     input_schema: obj(['id'], {
       id: str('配置集名（小写字母、数字、连字符）'),
       title: str('配置集是什么场景，一句话'),
@@ -420,10 +535,25 @@ export const COMMANDS = [
       kind: str('这几项是哪种', { enum: ['mock', 'env'] }),
       why: str('mock 的要写：为什么不用真值'),
       apply: { type: 'string', description: '这些项用哪个已登记操作施加（例：配置页 AB mock、全局特征 mock 页）；步骤里就不用再写 mock' },
+      cost: str('环境切换代价档位（用于 batch / next 排程）', { enum: ['heavy', 'medium', 'light'] }),
+      match: str('诊断输出自动匹配正则（用于 pre --evidence --all）'),
+      'override-file': str('本配置集显式使用的覆盖文件路径（存在时该文件不算残留污染）'),
       replace: { type: 'boolean', description: '整份替换（不给就按项名合并）' },
     }),
-    argv: 'acceptkit configset set {id} [--title {title}] --item {item}... --kind {kind} [--why {why}] [--apply {apply}] [--replace] --json',
+    argv: 'acceptkit configset set {id} [--title {title}] --item {item}... --kind {kind} [--why {why}] [--apply {apply}] [--cost {cost}] [--match {match}] [--override-file {override-file}] [--replace] --json',
     returns: '配置集 { id, title, items[{ key, value, kind, why }] }' },
+
+  { name: 'batch',
+    description: '按环境要求组织需求的用例执行顺序与批次（非破坏性优先、与当前设备环境一致优先、贪心最小化构建/账号/配置切换代价；多臂批次输出跨用例按臂执行计划）。'
+      + '不带 --open 只看分批计划和预计节省的切换成本；带 --open B1|all 按批为未开跑用例批量建运行（同 batch 共用一个 session，同样走评审单与冒烟闸）。',
+    input_schema: obj([], {
+      demand: DEMAND,
+      open: str('批量开跑哪一批：批次 id（如 B1）或 all'),
+      session: str('配 --open：自定义共享 session 名（不给自动生成）'),
+      all: flag('查看评审单里全部用例的分批（不限于尚未测完的）'),
+    }),
+    argv: 'acceptkit batch [{demand}] [--open {open}] [--session {session}] [--all] --json',
+    returns: '{kind: batch, demand, current_env, summary, batches, opened?, skipped?}' },
 
   { name: 'configset_show', description: '看配置集：每项的名、值、是 mock 还是环境、为什么',
     input_schema: obj([], { id: str('只看这一份') }),
@@ -432,6 +562,10 @@ export const COMMANDS = [
   { name: 'configset_diff', description: '两份配置集差在哪：只列取值不同的项（两组用例结果不一样，先看这个）',
     input_schema: obj(['a', 'b'], { a: str('配置集'), b: str('另一份配置集') }),
     argv: 'acceptkit configset diff {a} {b} --json', returns: '{ a, b, diff[{ key, a, b }] }' },
+
+  { name: 'configset_rm', description: '删一份没有用例引用的配置集（拆分后旧的那份）；还有用例引用就拒收',
+    input_schema: obj(['id'], { id: str('配置集') }),
+    argv: 'acceptkit configset rm {id} --json', returns: '{ removed }' },
 
   { name: 'clarify',
     description: '跑过的用例改清晰（AI 写的用例跑过一次后，必须清晰或判不可执行，否则不能再开跑）。不带写回参数：列出哪里不清晰，以及那次执行的事实（这一步跑过的命令、截的图、观测打开的页和读到的值）当候选；'
@@ -469,6 +603,8 @@ export const COMMANDS = [
       'config-unset': list('配 --node：从这一步起撤掉沿链继承来的配置集（配 --why）'),
       'no-config-unset': list('配 --node：取消撤掉'),
       'precondition-set': str('改第几条前置（从 0 数），new = 加一条；配 --text --how op:<操作>|manual --why'),
+      covers: str('声明这条用例覆盖改动研究（scope）里的哪几项，以及这一项坏了会失败的预期：K1=E2+E3,K3=E5'),
+      demand: str('配 --covers：按哪个需求的研究清单核对编号（缺省：引用了这条用例的需求）'),
       'precondition-rm': str('删第几条前置（从 0 数），配 --why'),
       text: str('配 --precondition-set：这条前置是什么'),
       how: str('配 --precondition-set：op:<操作 id>（能建立它的操作）或 manual（人工确认，--why 写理由）'),
@@ -476,9 +612,24 @@ export const COMMANDS = [
       'remove-expect': str('删一条断言（配 --why）；别的断言 real_twin 指向它的一并清掉，删前的样子留底'),
       via: str('读取通道（单独配 --expect，或跟 --add-expect / --observe-op 一起）', { enum: ['ui', 'log', 'diag', 'debugger', 'cli'] }),
       'why-not-ui': str('配 --via（不是 ui 时必填）：界面上为什么看不到'),
-      why: str('配 --unexecutable：为什么做不了，至少 10 字'),
+      why: str('配 --unexecutable：为什么做不了，至少 10 字；配 --executable：补了什么、现在为什么能跑'),
+      fix: str('配 --unexecutable：要补什么才能跑、谁来补（owner 据此定移出还是保留）'),
+      recommend: str('配 --unexecutable：你推荐移出还是保留、为什么'),
+      executable: { type: 'boolean', description: '补齐了、能跑了：清掉不可执行（配 --why）' },
+      retire: { type: 'boolean', description: '整条退役：标为已过时，禁止后续需求 --reuse（配 --why [--replaced-by --by]）' },
+      unretire: { type: 'boolean', description: '取消退役：重新启用（配 --why）' },
+      'replaced-by': str('配 --retire：替代它的新用例名'),
+      'clear-params': { type: 'boolean', description: '配 --node：去掉这一步的全部参数（换了操作后旧参数不再适用）' },
+      mock: str('配 --node / --expect：手写的字段名，可给多个，配 --scope --why'),
+      scope: str('配 --mock：global（全局信号）/ call-site（调用点上的字段）/ tool（操作自己的参数）', { enum: ['global', 'call-site', 'tool'] }),
+      'real-twin': str('配 --node / --expect：同用例里证明同一结论的真实触发预期（call-site 字段要它）'),
+      danger: str('配 --node：这一步是外发 / 破坏性动作的种类（publish / delete / …），配 --confirm'),
+      confirm: str('配 --danger：执行前要谁点头、为什么能做'),
+      waive: str('豁免一条检查（规则编号，如 Q32），写在用例上或 --expect 那条预期上，配 --why；接受风险类的还要 --by --quote'),
+      by: str('配 --waive：说这句原话的 owner'),
+      quote: str('配 --waive：owner 的原话（接受风险类检查的豁免只认原话）'),
     }),
-    argv: 'acceptkit clarify {case} [--run {run}] [--node {node} [--op {op}] [--param {param}...] [--op-id {op-id}] [--to-op {to-op} --human {human}...]] [--expect {expect} --see {see}... [--say {say}...]] [--unexecutable --why {why}] [--kind {kind}] [--config {config}...] [--no-config {no-config}...] [--add-expect {add-expect} --assert {assert} [--detail {detail}] --observe-op {observe-op} --checks {checks} [--twin-of {twin-of}]] [--via {via} [--why-not-ui {why-not-ui}]] [--remove-expect {remove-expect} --why {why}] [--remove-node {remove-node} --why {why}] [--node {node} --move-under {move-under}] [--expect {expect} --because-from {because-from} [--because-step {because-step} --because-input {because-input}] --why {why}] [--expect {expect} --role {role} [--demand-ref {demand-ref}]] [--precondition-set {precondition-set} [--text {text}] --how {how} --why {why}] [--precondition-rm {precondition-rm} --why {why}] [--add-node {add-node} --op {op} [--op-id {op-id}] [--param {param}...]] [--node {node} --config-unset {config-unset}... [--no-config-unset {no-config-unset}...] --why {why}] [--expect {expect} --input {input} [--why {why}]] --json',
+    argv: 'acceptkit clarify {case} [--run {run}] [--node {node} [--op {op}] [--param {param}...] [--clear-params] [--op-id {op-id}] [--to-op {to-op} --human {human}...]] [--expect {expect} --see {see}... [--say {say}...]] [--unexecutable --why {why} --fix {fix} [--recommend {recommend}]] [--executable --why {why}] [--retire --why {why} [--replaced-by {replaced-by}] [--by {by}]] [--unretire --why {why}] [--kind {kind}] [--node {node} --danger {danger} --confirm {confirm}] [--waive {waive} [--expect {expect}] --why {why} [--by {by} --quote {quote}]] [--node {node} --mock {mock}... --scope {scope} --why {why} [--real-twin {real-twin}]] [--config {config}...] [--no-config {no-config}...] [--add-expect {add-expect} --assert {assert} [--detail {detail}] --observe-op {observe-op} --checks {checks} [--twin-of {twin-of}]] [--via {via} [--why-not-ui {why-not-ui}]] [--remove-expect {remove-expect} --why {why}] [--remove-node {remove-node} --why {why}] [--node {node} --move-under {move-under}] [--expect {expect} --because-from {because-from} [--because-step {because-step} --because-input {because-input}] --why {why}] [--expect {expect} --role {role} [--demand-ref {demand-ref}]] [--precondition-set {precondition-set} [--text {text}] --how {how} --why {why}] [--precondition-rm {precondition-rm} --why {why}] [--add-node {add-node} --op {op} [--op-id {op-id}] [--param {param}...]] [--node {node} --config-unset {config-unset}... [--no-config-unset {no-config-unset}...] --why {why}] [--expect {expect} --input {input} [--why {why}]] [--covers {covers} [--demand {demand}]] --json',
     returns: '不带写回参数：{ kind: clarify, status, items[{ at, type, msg, facts, fix }], did_in_run }；写回后：{ kind: clarify, status, left[] }' },
 
   { name: 'ask',
@@ -510,15 +661,16 @@ export const COMMANDS = [
     argv: 'acceptkit ask list {demand} --json', returns: '{ demand, asks[] }' },
 
   { name: 'consult_decide',
-    description: 'owner 对一份测法建议的决定：改（--adopt）或不改（--reject），记他本人的原话。只在用户回答了 trigger_proposal 卡片后用',
-    input_schema: obj(['proposal', 'by', 'quote'], {
+    description: '对一份测法建议定改不改（proposal_due 卡片）。改（--adopt）你自己定，写 --why；不改（--reject）= 接受只验判定那一段的风险，只认 owner 本人的原话（先登记 finding 问他）。',
+    input_schema: obj(['proposal'], {
       proposal: str('测法建议编号，如 T1'),
-      adopt: { type: 'boolean', description: '改成真实触发' },
-      reject: { type: 'boolean', description: '不改' },
-      by: str('谁定的（owner 本人）'),
-      quote: str('他的原话'),
+      adopt: { type: 'boolean', description: '改成真实触发（你定，配 --why）' },
+      reject: { type: 'boolean', description: '不改（只认 owner，配 --by --quote）' },
+      why: str('配 --adopt：为什么改得成、要补什么'),
+      by: str('配 --reject：owner 本人'),
+      quote: str('配 --reject：他的原话'),
     }),
-    argv: 'acceptkit consult decide {proposal} [--adopt] [--reject] --by {by} --quote {quote} --json',
+    argv: 'acceptkit consult decide {proposal} [--adopt --why {why}] [--reject --by {by} --quote {quote}] --json',
     returns: '更新后的测法建议' },
 
   { name: 'context',

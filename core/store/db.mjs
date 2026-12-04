@@ -3,8 +3,9 @@
 // 正本在这里的：设备租约（只由 CLI 写，需要原子读改写）、审批记录、环境快照。
 // 派生在这里的：用例 / 运行 / 结论索引 —— 正本是项目目录里的 JSON 文件（人可读，项目自带脚本可能直接读写），
 // 索引按文件内容哈希增量重建，任何时候都能从文件完整重建，所以不是双写。
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, appendFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 
 // node:sqlite 在 Node 22 上会打 ExperimentalWarning，混进 --json 输出就坏了；只屏蔽这一条。
@@ -109,6 +110,18 @@ export function loadLeases(root) {
   return out;
 }
 export class LeaseConflict extends Error {}
+// 占用的每次换主 / 放掉都记进全机设备账本（device-ops.jsonl），带是哪条命令、哪个会话改的。
+// 以前只有「占上」留痕：占用凭空没了查不到是谁放的，没人占的机器又会被别的需求的脚本当成空闲去点（实测 2026-12-01）。
+function logLeaseChanges(root, seen, map) {
+  const ch = [];
+  for (const [udid, l] of Object.entries(map)) { const was = seen.has(udid) ? JSON.parse(seen.get(udid)).run : null; if (String(was) !== String(l.run)) ch.push({ device: udid, from_run: was, to_run: l.run }); }
+  for (const udid of seen.keys()) if (!(udid in map)) ch.push({ device: udid, from_run: JSON.parse(seen.get(udid)).run, to_run: null });
+  // 临时目录里的项目是测试夹具：不往真账本里写
+  if (!ch.length || (!process.env.ACCEPTKIT_DEVICE_OPS && (root.startsWith(tmpdir()) || root.startsWith('/private' + tmpdir())))) return;
+  const f = process.env.ACCEPTKIT_DEVICE_OPS || join(homedir(), '.config', 'acceptkit', 'device-ops.jsonl');
+  try { mkdirSync(dirname(f), { recursive: true });
+    for (const c of ch) appendFileSync(f, JSON.stringify({ at: new Date().toISOString(), via: 'lease', project: root, ...c, argv: process.argv.slice(2).join(' ').slice(0, 300), session: process.env.CLAUDE_SESSION_ID || null, pid: process.pid }) + '\n'); } catch {}
+}
 export function saveLeases(root, map) {
   const db = openDb(root);
   const seen = _leaseSeen.get(root) || new Map();
@@ -132,6 +145,7 @@ export function saveLeases(root, map) {
     }
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
+  logLeaseChanges(root, seen, map);
   loadLeases(root);   // 快照跟上库里现在的样子
 }
 
@@ -255,6 +269,11 @@ export function bindLoop(root, key, demand, cwd = null) {
   openDb(root).prepare('INSERT INTO loop_bindings(key, demand, at, cwd) VALUES (?,?,?,?) ON CONFLICT(key) DO UPDATE SET demand=excluded.demand, at=excluded.at, cwd=excluded.cwd').run(key, demand, new Date().toISOString(), cwd);
 }
 export const unbindLoop = (root, key) => openDb(root).prepare('DELETE FROM loop_bindings WHERE key = ?').run(key).changes > 0;
+// acceptkit wait 在等哪个需求（engine 的 cmdWait 写；停止钩子、看板读）。进程还活着才算在等
+export const waitPidFile = (root, D) => join(root, '.acceptkit', `wait-${String(D).replace(/[^\w.-]/g, '_')}.pid`);
+export function waitAlive(root, D) {
+  try { const pid = Number(readFileSync(waitPidFile(root, D), 'utf8').trim()); if (!pid) return false; process.kill(pid, 0); return true; } catch { return false; }
+}
 export const loopBinding = (root, key) => openDb(root).prepare('SELECT * FROM loop_bindings WHERE key = ?').get(key) || null;
 // 执行者还有活却自己 loop stop：记下谁、何时、为什么、还剩几件。看板上「没人在跑」时把这条摆出来，owner 才知道是谁停的、为什么停
 export function recordLoopStop(root, demand, rec) {
@@ -262,6 +281,23 @@ export function recordLoopStop(root, demand, rec) {
 }
 export function lastLoopStop(root, demand) {
   const v = openDb(root).prepare('SELECT v FROM meta WHERE k = ?').get(`loop_stop:${demand}`)?.v;
+  try { return v ? JSON.parse(v) : null; } catch { return null; }
+}
+// 记录某需求最近一次由哪个框架 / 会话 / 目录在推进，供 loop 结束或会话退出后自动唤醒续跑（core/wake.mjs）
+export function recordDemandSession(root, demand, ref) {
+  if (!demand || !ref) return;
+  const prev = lastDemandSession(root, demand) || {};
+  const merged = {
+    host: ref.host || prev.host || null,
+    session: ref.session || prev.session || null,
+    cwd: ref.cwd || prev.cwd || null,
+    ...(ref.bin || prev.bin ? { bin: ref.bin || prev.bin } : {}),
+    recorded_at: new Date().toISOString(),
+  };
+  openDb(root).prepare('INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)').run(`last_session:${demand}`, JSON.stringify(merged));
+}
+export function lastDemandSession(root, demand) {
+  const v = openDb(root).prepare('SELECT v FROM meta WHERE k = ?').get(`last_session:${demand}`)?.v;
   try { return v ? JSON.parse(v) : null; } catch { return null; }
 }
 export const listLoopBindings = root => openDb(root).prepare('SELECT * FROM loop_bindings ORDER BY at DESC').all();

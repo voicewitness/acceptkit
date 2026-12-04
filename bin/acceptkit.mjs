@@ -261,14 +261,29 @@ async function know({ pos, opt }) {
   const K = await import('../core/knowledge.mjs');
   const { mask } = await import('../core/secrets.mjs');
   const s = pos[0] || 'list';
-  const show = (e) => console.log(`- ${mask(P.root, e.text).replace(/\n/g, '\n  ')}\n    ${e.file.replace(P.root + '/', '')}:${e.line}${e.heading ? ` · ${e.heading}` : ''}${e.state ? ` · ${e.state}` : ''}`);
+  const show = (e) => console.log(`- ${mask(P.root, e.text).replace(/\n/g, '\n  ')}\n    ${e.scope && e.scope !== 'project' ? `[${e.scope}] ` : ''}${e.rel || e.file.replace(P.root + '/', '')}:${e.line}${e.heading ? ` · ${e.heading}` : ''}${e.state ? ` · ${e.state}` : ''}`);
   if (s === 'add') {
     const text = pos.slice(1).join(' ') || die('用法：acceptkit know add "<内容 #标签>" [--file f.md] [--heading 标题] [--source 来源]');
     const f = K.add(P.root, { text, file: opt.file ? String(opt.file) : 'notes.md', heading: opt.heading ? String(opt.heading) : '', source: opt.source ? String(opt.source) : '' });
     console.log(`✓ 记进 ${f}`); return;
   }
+  if (s === 'promote') {
+    const ref = pos[1] || die('用法：acceptkit know promote <文件>:<行号> --to host:<宿主> [--file notes.md] [--heading 标题] [--move]');
+    const { resolveHostPackTarget } = await import('../core/project.mjs');
+    try {
+      const target = resolveHostPackTarget(P.root, opt.to);
+      const r = K.promoteEntry(P.root, ref, target.root, {
+        file: opt.file ? String(opt.file) : 'notes.md',
+        heading: opt.heading ? String(opt.heading) : '',
+        removeSource: !!opt.move,
+        source: opt.source ? String(opt.source) : `promote from ${P.config.name || basename(P.root)}`,
+      });
+      console.log(`✓ 已沉淀到宿主包 [${target.id}]：${r.from} → ${r.to}${r.moved ? '（原项目条目已移出）' : ''}`);
+    } catch (e) { die(e.message); }
+    return;
+  }
   if (s === 'find') { const r = K.find(P.root, pos.slice(1)); if (!r.length) console.log('（没找到）'); r.forEach(show); return; }
-  if (s === 'list') { const r = K.allEntries(P.root); console.log(`知识 ${r.length} 条`); r.forEach(show); return; }
+  if (s === 'list') { const r = K.allEntries(P.root); console.log(`知识 ${r.length} 条${P.config._hostPacks?.length ? `（含宿主包：${P.config._hostPacks.map(h => h.id).join('、')}）` : ''}`); r.forEach(show); return; }
   if (s === 'edit' || s === 'rm') {
     const ref = pos[1] || die(`用法：acceptkit know ${s} <文件>:<行号>${s === 'edit' ? ' "<新内容 #标签>"' : ''}`);
     const text = s === 'edit' ? (pos.slice(2).join(' ') || die('要给新内容')) : null;
@@ -319,8 +334,9 @@ async function setting({ pos, opt }) {
   if (sub === 'show') {
     const st = S.settingsStatus(P.root, P.config);
     if (!st.length) { console.log('项目还没有登记被测 App（宿主），没有要设置的项：acceptkit host add <宿主> --platform P …'); return; }
+    const scopeTag = x => x.scope === 'user' ? '（来自本机默认）' : (x.scope?.startsWith('host:') ? `（来自宿主包 ${x.scope.slice(5)}）` : (!x.own ? '（同平台共用）' : ''));
     for (const x of st) {
-      console.log(`${STATE_ICON[x.status].padEnd(6)} ${x.title.padEnd(24)} ${x.rel}${x.status !== 'missing' && !x.own ? '（同平台共用）' : ''}${x.actions.length ? `  动作：${x.actions.join(' / ')}` : ''}\n         用在：${x.step}`);
+      console.log(`${STATE_ICON[x.status].padEnd(6)} ${x.title.padEnd(24)} ${x.rel}${x.status !== 'missing' ? scopeTag(x) : ''}${x.actions.length ? `  动作：${x.actions.join(' / ')}` : ''}\n         用在：${x.step}`);
       if (x.status === 'missing') for (const c of S.borrowCandidates(P.root, P.config, x.slot, x.platform, x.host))
         console.log(`         可借鉴 ${c.host}（${STATE_ICON[c.state].slice(2)}）：acceptkit setting borrow ${x.slot} --platform ${x.platform} --host ${x.host} --from ${c.host}`);
     }
@@ -372,10 +388,24 @@ async function settingCmd(slot, { pos, opt }) {
   const h = resolveHost(P.config, { host: opt.host ? String(opt.host) : null, platform });
   if (h.error) die(h.error);
   const app = P.config.hosts[h.id][platform] || {};
-  const META = ['platform', 'host', 'dry', 'action', 'project', 'try'];
+  const META = ['platform', 'host', 'dry', 'action', 'project', 'try', 'device'];
   const vars = { bundle: app.bundle || app.package, port: process.env.ACCEPTKIT_APP_PORT || app.port,
     ...Object.fromEntries(Object.entries(opt).filter(([k]) => !META.includes(k)).map(([k, v]) => [k, String(v)])) };
   const o = { host: h.id, tryGuess: !!opt.try };
+  // iOS 驱动按端口找 app：同机两台模拟器都开着被测 App 时，端口会落到另一台上，点下去改的是别人那台（实测：一个需求的执行者
+  // 用 --port 点「跳过登录」，点到了另一个需求正在跑的那台）。端口必须正是你声明的那台、且那台在台账上被占着。
+  if (slot === 'driver' && platform === 'ios' && vars.port && !opt.dry) {
+    const { portOwnerSims } = await import('../core/port-owner.mjs');
+    const { loadLeases } = await import('../core/store/db.mjs');
+    const { readUserConfig } = await import('../core/project.mjs');
+    const owners = portOwnerSims(vars.port);
+    const lease = u => { for (const r of [P.root, ...(readUserConfig().projects || [])]) { try { const l = loadLeases(r)[u]; if (l) return l; } catch {} } return null; };
+    if (owners.length !== 1 || owners[0].startsWith('pid:')) die(`端口 ${vars.port} ${owners.length ? `有 ${owners.join(' / ')} 在听` : '没有 app 在听'}，不是唯一一台模拟器的端口：不点。先确认你占的那台上 app 的端口（acceptkit device list）`);
+    const own = owners[0], l = lease(own);
+    if (!opt.device) die(`端口 ${vars.port} 属于 ${own}${l ? `（台账上是运行 ${l.run} 占着）` : ''}。带 --device <你占的那台的 udid> 再点；端口不在你那台上就不许点`);
+    if (String(opt.device) !== own) die(`端口 ${vars.port} 在 ${own} 上，不是你声明的 ${opt.device}${l ? `：那台是运行 ${l.run} 占着的` : ''}。找你那台的端口（acceptkit device list）`);
+    if (!l) die(`${own} 不在台账上：先 acceptkit device acquire 再操作`);
+  }
   if (opt.dry) { const a = S.resolveAction(P.root, slot, platform, action, vars, o); if (a.error) die(a.error); console.log(`${a.rel}\n${a.cmdLine}`); return; }
   const r = S.runAction(P.root, slot, platform, action, vars, { inherit: slot === 'build', ...o });
   if (!r.cmdLine) die(r.error);
@@ -391,6 +421,7 @@ async function settingCmd(slot, { pos, opt }) {
 // 被测 App（宿主）登记：一个项目可以有多个 App，包名、构建做法、宿主专属的操作配方都按宿主 id 存。
 const HOST_USAGE = `用法：
   acceptkit host [show]
+  acceptkit host use <宿主包id|路径>                                        接入共享宿主知识包（写入 useHosts）
   acceptkit host add <宿主> --platform ios --bundle <bundle id> [--port N] [--title …]
   acceptkit host add <宿主> --platform android --package <包名> [--title …]
   acceptkit host add <宿主> --platform web --port N [--tab-match <网址正则>] [--title …]
@@ -432,6 +463,23 @@ async function hostCmd({ pos, opt }) {
         const cand = S.borrowCandidates(P.root, cfg, slot, platform, id);
         console.log(`  · 还没有${S.SLOTS[slot].title}设置：acceptkit setting set ${slot} --platform ${platform} --host ${id} …${cand.map(c => `\n      或借鉴 ${c.host}：acceptkit setting borrow ${slot} --platform ${platform} --host ${id} --from ${c.host}`).join('')}\n      或借鉴别的项目：… --from <项目目录>:<宿主>`);
       }
+      return;
+    }
+    if (sub === 'use') {
+      const { resolveHostPackTarget } = await import('../core/project.mjs');
+      const spec = String(id).trim();
+      const target = resolveHostPackTarget(P.root, spec.startsWith('host:') ? spec : (/^(\.|\/|~)/.test(spec) ? spec : `host:${spec}`));
+      if (!existsSync(target.root)) die(`找不到宿主知识包目录：${target.root}（可先建好目录或用 know/ops promote 自动创建）`);
+      const f = join(P.root, CONFIG_NAME);
+      const raw = JSON.parse(readFileSync(f, 'utf8'));
+      const val = /^(\.|\/|~)/.test(spec) ? spec : target.id;
+      raw.useHosts = [...new Set([...(raw.useHosts || []), val])];
+      writeFileSync(f, JSON.stringify(raw, null, 2) + '\n');
+      const { loadOpsScoped } = await import('../core/ops.mjs');
+      const { allEntries } = await import('../core/knowledge.mjs');
+      const opsN = [...loadOpsScoped(P.root).sources.values()].filter(s => s === `host:${target.id}`).length;
+      const knowN = allEntries(P.root).filter(e => e.scope === `host:${target.id}`).length;
+      console.log(`✓ 项目已接入宿主知识包 [${target.id}]（${target.root}）：立即可用 ${opsN} 条共享操作、${knowN} 条共享知识`);
       return;
     }
     if (sub === 'rm') {
@@ -520,13 +568,25 @@ async function opsCmd({ pos, opt }) {
   const fmtProb = x => `  ${x.level === 'block' ? '✗' : '·'} ${x.id}${x.platform ? ` [${x.platform}]` : ''} ${x.msg}`;
   try {
     if (!sub) {
-      const ops = O.loadOps(P.root);
+      const { ops, sources } = O.loadOpsScoped(P.root);
       console.log(`操作库（${Object.keys(ops).length} 条）—— 用例的 op_id 从这里取：`);
       for (const [k, v] of Object.entries(ops)) {
         const marks = Object.entries(v.platforms || {}).map(([p, r]) => r.absent ? `${p}✗` : r.state === 'guess' ? `${p}?` : p);
-        console.log(`  ${k.padEnd(30)} ${v.title}   ${marks.join(' ')}`);
+        const src = sources.get(k);
+        console.log(`  ${k.padEnd(30)} ${v.title}${src && src !== 'project' ? ` [${src}]` : ''}   ${marks.join(' ')}`);
       }
-      console.log(`\n✗ 缺实现  ? 推测（确认后才用）\n看某条：acceptkit ops <id>；写回新做法：acceptkit ops set <id> --platform P …`);
+      console.log(`\n✗ 缺实现  ? 推测（确认后才用）\n看某条：acceptkit ops <id>；写回新做法：acceptkit ops set <id> --platform P …；沉淀到宿主包：acceptkit ops promote <id> --to host:<宿主>`);
+      return;
+    }
+    if (sub === 'promote') {
+      const opId = pos[1] || die('用法：acceptkit ops promote <op_id> --to host:<宿主> [--platform P] [--force]');
+      const { resolveHostPackTarget } = await import('../core/project.mjs');
+      const target = resolveHostPackTarget(P.root, opt.to);
+      const r = O.promoteOp(P.root, opId, target.root, {
+        platform: opt.platform ? String(opt.platform) : null,
+        overwrite: !!opt.force,
+      });
+      console.log(`✓ 操作 ${r.id}（${r.platform}）已沉淀到宿主包 [${target.id}]：${r.path}`);
       return;
     }
     if (sub === 'check') {
@@ -538,9 +598,11 @@ async function opsCmd({ pos, opt }) {
       if (blocks) process.exit(1);
       return;
     }
-    if (!['set', 'confirm', 'verify', 'rm', 'extract'].includes(sub)) {
-      const o = O.loadOps(P.root)[sub] || die(`操作库里没有 ${sub}（新增：acceptkit ops set ${sub} --platform P --title … --why … --how …）`);
-      console.log(`■ ${sub} —— ${o.title}\n  为什么：${o.why}`);
+    if (!['set', 'confirm', 'verify', 'rm', 'extract', 'promote'].includes(sub)) {
+      const { ops, sources } = O.loadOpsScoped(P.root);
+      const o = ops[sub] || die(`操作库里没有 ${sub}（新增：acceptkit ops set ${sub} --platform P --title … --why … --how …）`);
+      const src = sources.get(sub);
+      console.log(`■ ${sub} —— ${o.title}${src && src !== 'project' ? ` [${src}]` : ''}\n  为什么：${o.why}`);
       for (const [plat, r] of Object.entries(o.platforms || {})) {
         console.log(`\n  [${plat}]${r.absent ? '  ✗ 缺实现' : `  ${O.STATE_LABEL[r.state] || '（没写状态）'}`}`);
         for (const [k, v] of Object.entries(r)) if (k !== 'state') console.log(`    ${k}: ${Array.isArray(v) ? v.map(x => typeof x === 'object' ? JSON.stringify(x) : x).join('\n      ') : typeof v === 'object' ? JSON.stringify(v) : v}`);
@@ -931,7 +993,7 @@ const HELP = `acceptkit ${VERSION} — 本机验收 Agent 工具箱（不调用�
   setting borrow <项> --platform P --host H --from [<项目目录>:]<宿主>   新 App 先借别的 App 的做法（拷成自己的，推测）
   setting confirm <项> … · setting verify <项> … --evidence "<核对了什么>"
   build [--platform P] [--host H] [--try] [--dry]   按构建设置构建；--try 试跑推测的（借鉴来的）做法
-  drive <动作> [--platform P] [--host H] [--try]    按驱动设置操作 App（如 tap --text 允许）
+  drive <动作> [--platform P] [--host H] [--device <udid>] [--try]    按驱动设置操作 App（如 tap --text 允许）；iOS 带端口时必须 --device 且端口正在你占的那台上
 项目配置与操作库（由你设置；写入时校验，手改的文件用 check 查）
   config [show] · config set <键> <值> · config add|rm <列表键> <值> … · config check
   config add gate.allow <设备号|包名|租户号> --kind device|bundle|tenant --note "…"   允许操作的目标
@@ -953,6 +1015,8 @@ const HELP = `acceptkit ${VERSION} — 本机验收 Agent 工具箱（不调用�
 用例与运行（引擎）
   protocol [--json]                    命令清单：循环里用到的命令，照工具定义的格式（名字、说明、参数 schema、argv、返回）
   next <需求> [--json]                  还剩什么：工具从记录推出卡片，照第一张能做的做，做完再 next
+  batch [<需求>] [--open B1|all] [--json]  按环境分批排程：减少构建/账号/配置切换与破坏性用例交叉；--open 按批开跑
+  pre <运行> [--evidence f --all | --check]  本运行全量前提与环境核对（preconditions / pins / 基线 / 残留覆盖 / 生效配置集）
   consult <运行> --expect E [--json]   拿不出证据时：按判据面给常见取证入口、要问清的业务问题、通识问题、问 owner 的草稿
   context <运行> --node nN [--json]     做这一步之前取经验：做法、shows、danger、相关知识、遮蔽层、以往失败 / 驳回、截图做法
   read <资源> [--offset N] [--limit M] [--json]   卡片 read 指针指向的长内容，分页读
@@ -992,6 +1056,26 @@ const own = {
   host: () => hostCmd(flags(3)),
   link: () => linkCmd(flags(3)),
   serve: () => serveCmd(flags(3)),
+  wake: async () => {
+    const P = await needProject();
+    const { pos, opt } = flags(3);
+    const D = pos[0] || die('用法：acceptkit wake <需求> [--dry-run] [--force] [--mode auto|resume|spawn] [--host <宿主>] [--prompt "<提示>"] [--json]');
+    const { wakeDemand } = await import('../core/wake.mjs');
+    const res = await wakeDemand(P.root, String(D), {
+      reason: opt.reason ? String(opt.reason) : '手动命令',
+      dryRun: Boolean(opt['dry-run']),
+      force: Boolean(opt.force),
+      mode: opt.mode && opt.mode !== 'auto' ? String(opt.mode) : null,
+      host: opt.host ? String(opt.host) : null,
+      session: opt.session ? String(opt.session) : null,
+      prompt: opt.prompt ? String(opt.prompt) : null,
+    });
+    if (opt.json) { console.log(JSON.stringify(res, null, 2)); if (!res.ok) process.exit(1); return; }
+    if (!res.ok) die(res.error || '唤醒失败');
+    if (res.skipped) { console.log(`⏭️  跳过唤醒 ${D}（${res.skipped}）`); return; }
+    if (res.dryRun) { console.log(`🔎 预览唤醒 ${D} [${res.mode}${res.host ? ` · ${res.host}` : ''}]: ${res.url || res.shellCommand || [res.bin, ...(res.args || [])].join(' ')}`); return; }
+    console.log(`✓ 已唤醒 ${D} [${res.mode}${res.host ? ` · ${res.host}` : ''}]${res.pid ? ` pid=${res.pid}` : ''}${res.logFile ? ` 日志=${res.logFile}` : ''}`);
+  },
   ops: () => opsCmd(flags(3)),
   build: () => settingCmd('build', flags(3)),
   drive: () => settingCmd('driver', flags(3)),
@@ -1029,6 +1113,22 @@ const own = {
     const sc = pickScreen(value);
     const avds = applyDevicePref();
     console.log(`✓ ${key} = ${value}${sc ? `（这台机器上是 ${sc.w}×${sc.h} 那块${sc.main ? '，主屏' : ''}）` : ''}。已写进 ${avds.length} 台验收 AVD 的窗口位置（${avds.join('、')}），下次开机就在这块上；已经开着的不动`);
+  },
+  // 反思记录（docs/reflect.md 第四节）：owner 指出一个问题、修 acceptkit 之前先过七问，记下这次走哪种修法；
+  // 同一件事第二次只补提示会被拒（第 7 问）。存在用户目录：现场带项目的事，不进开源仓库
+  lesson: async () => {
+    const L = await import('../core/lessons.mjs');
+    const { opt } = flags(4), file = join(USER_CONFIG, '..', 'lessons.jsonl');
+    if (sub === 'list') { const r = L.listLessons(file); if (opt.json) { console.log(JSON.stringify(r, null, 1)); return; }
+      if (!r.items.length) { console.log('还没有记录'); return; }
+      for (const it of r.items) console.log(`${it.times > 1 ? '⚠' : '·'} ${it.root}（${it.times} 次：${it.ids.join(' ')}；修法 ${it.routes.join(' / ')}）${it.what.slice(0, 90)}`);
+      return; }
+    if (sub !== 'add') die('lesson 的子命令是 add / list。修 acceptkit 前先读 docs/reflect.md；acceptkit lesson add --what … --route prompt|state|check|gate|hook|knowledge --why … --fix <文件> [--same L<n>] [--by <谁指出的>]');
+    mkdirSync(join(USER_CONFIG, '..'), { recursive: true });
+    const proj = await loadProject().catch(() => ({}));
+    try { const r = L.addLesson(file, { what: opt.what, route: opt.route, why: opt.why, fix: opt.fix, same: opt.same, by: opt.by }, { bases: [REPO_ROOT, proj.root].filter(Boolean) });
+      console.log(opt.json ? JSON.stringify(r) : `✓ ${r.id}（这件事第 ${r.occurrence} 次）${r.note}`); }
+    catch (e) { if (!e.refused) throw e; if (opt.json) console.log(JSON.stringify({ refused: e.message })); else console.error('acceptkit: ' + e.message); process.exitCode = 1; }
   },
   // 宿主钩子：由宿主从任意目录调起，不需要项目（core/hooks.mjs）。run 的 stdout 只给宿主看，其余命令输出卡片
   hook: async () => {

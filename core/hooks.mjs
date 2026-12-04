@@ -12,17 +12,20 @@
 import { existsSync, readFileSync, statSync, appendFileSync, mkdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, resolve, sep, basename, dirname } from 'node:path';
-import { readUserConfig, readConfig, REPO_ROOT, USER_CONFIG } from './project.mjs';
-import { loadLeases, loopBinding, listLoopBindings, unbindLoop, bindLoop, recordLoopStop } from './store/db.mjs';
+import { readUserConfig, readConfig, loadPack, REPO_ROOT, USER_CONFIG } from './project.mjs';
+import { loadLeases, loopBinding, listLoopBindings, unbindLoop, bindLoop, recordLoopStop, recordDemandSession, waitAlive } from './store/db.mjs';
+import { captureSession } from './host-wake.mjs';
+import { locateDemandForCwd } from './demand-identity.mjs';
 import { nextCards } from './next.mjs';
 import { WAIT_OWNER, HAS_ASK_ID } from './ask-gate.mjs';
 import * as ANDROID from '../adapters/android/device.mjs';
+import { portOwnerSim } from './port-owner.mjs';
 import { runHook, verdictOf, hookProblems, installSnippet, install, configPath, HOST_IDS } from './host-hooks.mjs';
 
 export const HOOKS = [
   { id: 'H1', event: 'before_tool', on: 'shell', run: 'guard_device', mode: 'block', title: '动验收设备只走 acceptkit',
     // 所有发往设备的 adb / simctl 命令都过这道（不只装卸包）；命令是跑一个脚本文件的，脚本里的 adb 也算（见 guard_device）
-    match: 'emulator[^|;&]*-avd|avdmanager[^|;&]*\\bcreate|simctl\\s|\\badb\\b|\\.avd/[^ ]*\\.lock|cp\\s[^|;&]*\\.avd|\\b(node|bash|sh|zsh|python3?)\\s+[^|;&]*\\.(mjs|cjs|js|sh|py)\\b|--(serial|device|udid|device-id)[=\\s]|\\bANDROID_SERIAL=' },
+    match: 'emulator[^|;&]*-avd|avdmanager[^|;&]*\\bcreate|simctl\\s|\\badb\\b|\\.avd/[^ ]*\\.lock|cp\\s[^|;&]*\\.avd|\\b(node|bash|sh|zsh|python3?)\\s+[^|;&]*\\.(mjs|cjs|js|sh|py)\\b|--(serial|device|udid|device-id)[=\\s]|\\bANDROID_SERIAL=|\\bxcodebuild\\b|(?:^|\\s)(?:-p|--port)[=\\s]+\\d{2,5}\\b' },
   { id: 'H2', event: 'before_tool', on: 'write', run: 'guard_state', mode: 'block', title: '验收记录只由 acceptkit 写',
     match: 'runs/[^/]+/result\\.json$|/state/(plans|blockers|rounds|review)/|/\\.acceptkit/|acceptkit\\.project\\.json$' },
   { id: 'H3', event: 'stop', on: 'any', run: 'loop_next', mode: 'continue', title: '验收没做完别停' },
@@ -154,6 +157,21 @@ export function deviceTargets(t, { script = false } = {}) {
   for (const c of simCalls) { const u = /\b([0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12})\b/i.exec(c); if (u) ids.add(u[1].toUpperCase()); else anyIos = true; }
   return { ids: [...ids], any, anyIos };
 }
+// xcodebuild test 会自己把 -destination 指的模拟器起起来（不经 simctl，上面的认法看不见）：按 id= / name= 认出目标。
+// 实测：单测时 xcodebuild 把验收白名单里的模拟器起了起来，没登记占用，执行者关不掉就请用户用「!」代跑 simctl shutdown
+const XCB_TEST = /\b(test|test-without-building)\b/;
+function xcodebuildTargets(t) {
+  const calls = [...String(t).matchAll(new RegExp(CMD_POS + String.raw`(?:[\w.~/-]*/)?(?:xcrun\s+)?(xcodebuild\s[^\n|;&]*)`, 'gm'))].map(m => m[1]).filter(c => XCB_TEST.test(c));
+  if (!calls.length) return null;
+  const ids = new Set(), names = new Set();
+  for (const c of calls) for (const m of c.matchAll(/-destination\s+(?:'([^']*)'|"([^"]*)"|(\S+))/g)) for (const kv of (m[1] ?? m[2] ?? m[3]).split(',')) {
+    const [k, ...v] = kv.split('='), val = v.join('=').trim();
+    if (k.trim() === 'id' && val) ids.add(val.toUpperCase()); if (k.trim() === 'name' && val) names.add(val); }
+  if (names.size) for (const d of iosSims()) if (names.has(d.name)) ids.add(d.udid);
+  return { ids: [...ids], unknown: !ids.size };
+}
+const iosSims = () => { try { const j = JSON.parse(spawnSync('xcrun', ['simctl', 'list', 'devices', 'available', '-j'], { encoding: 'utf8', timeout: 10_000 }).stdout || '{}');
+  return Object.values(j.devices || {}).flat().map(d => ({ udid: String(d.udid).toUpperCase(), name: d.name, state: d.state })); } catch { return []; } };
 const bootedIosIds = () => { try { const j = JSON.parse(spawnSync('xcrun', ['simctl', 'list', 'devices', 'booted', '-j'], { encoding: 'utf8', timeout: 10_000 }).stdout || '{}');
   return Object.values(j.devices || {}).flat().filter(d => d.state === 'Booted').map(d => String(d.udid).toUpperCase()); } catch { return []; } };
 const connectedIds = () => { const out = []; try { if (ANDROID.available()) for (const d of ANDROID.listDevices()) { const id = ANDROID.identityOf(d.serial); if (id) out.push(id); } } catch {} return out; };
@@ -188,6 +206,23 @@ const DECIDE = {
       + `本机没有合适的 AVD：别自己建，把要什么配置（内存 / GPU / 系统版本）告诉用户，请他建好并加进白名单（acceptkit config add gate.allow …）。` };
     const acc = acceptanceDevices();
     const isAcc = id => acc.has(id) || acc.has(String(id).toUpperCase());
+    for (const t of cmds) { const x = xcodebuildTargets(t); if (!x) continue;
+      const hitIds = x.ids.filter(isAcc);
+      if (!hitIds.length) continue;
+      const why = holdCheck(hitIds, n.session); if (!why) continue;
+      const spare = iosSims().filter(d => !isAcc(d.udid)).slice(0, 3).map(d => `${d.name} ${d.udid}`);
+      logOp({ session: n.session, denied: true, devices: hitIds, cmd: t.slice(0, 300), where: 'xcodebuild test' });
+      return { decision: 'deny', reason: `xcodebuild test 会自己把 ${hitIds.join('、')} 起起来，它是验收设备（${hitIds.map(i => acc.get(i) || acc.get(i.toUpperCase())).join('；')}）。`
+        + `单测别用验收设备：-destination 'id=<不在验收白名单里的模拟器>'${spare.length ? `（本机可用：${spare.join('；')}）` : '（本机没有白名单外的模拟器：把要什么系统版本告诉用户，请他建一台）'}；`
+        + '真要在这台上跑，先 acceptkit device acquire --run <运行> 占上。' }; }
+    // 按端口连 app 的调用（驱动工具 -p N、脚本 --port N；端口不在验收模拟器上的一律不管）：端口此刻在哪台模拟器上就是动哪台。
+    // 不看这个，脚本拿错端口点到的是别的会话正在跑的那台（实测 2026-12-01：两台同跑，弹窗清理脚本点到了另一台）
+    for (const t of cmds) for (const m of t.matchAll(/(?:^|\s)(?:-p|--port)[=\s]+(\d{2,5})\b/g)) {
+      const owner = portOwnerSim(m[1]); if (!owner || !isAcc(owner)) continue;
+      const why = holdCheck([owner], n.session);
+      if (why) { logOp({ session: n.session, denied: true, devices: [owner], cmd: t.slice(0, 300), where: `端口 ${m[1]}` }); return { decision: 'deny', reason: `这条命令连的端口 ${m[1]} 此刻在验收设备 ${owner} 上。${why}。端口会在两台模拟器之间换，按 udid 核过监听进程再用（lsof -nP -iTCP:<端口> -sTCP:LISTEN → ps 看在哪台的 Devices/<udid>/ 下）` }; }
+      logOp({ session: n.session, devices: [owner], cmd: t.slice(0, 300), where: `端口 ${m[1]}` });
+    }
     // 命令本身 + 它要跑的脚本里，发往设备的调用打到了哪些验收设备
     const targets = [...cmds.map(t => ({ t, where: '这条命令' })), ...cmds.flatMap(t => scriptTexts(t, n.cwd)).map(x => ({ t: x.text, where: `脚本 ${x.file}`, script: true }))]
       .map(x => ({ ...x, d: deviceTargets(x.t, { script: x.script }) })).filter(x => x.d);
@@ -208,7 +243,8 @@ const DECIDE = {
     if (fresh?.run) return { decision: 'allow', reason: `${hit[0]} 在 ${fresh.at} 由 run=${fresh.run} 过闸（${fresh.action}），${GATE_FRESH_MIN} 分钟内放行` };
     return { decision: 'deny', reason: `这条命令动的是验收设备 ${hit[0]}（${hit[1]}）。${fresh?.miss ? `有闸但不算：${fresh.miss}。` : ''}要验收就走 acceptkit：`
       + `起 / 选设备用 acceptkit device acquire --run <运行>；装包先过闸：acceptkit gate --action "<要做什么>" --sim ${hit[0]} --bundle <包名> --run <运行>（目标要显式给，闸不从文字里猜），过了就做（本 run 占着的设备不用再问用户）；卸载、清数据过闸要带理由：acceptkit gate --action "卸载 …" --reason <登记的理由 id> --why "<现场>"（没有登记的理由覆盖，闸会告诉你怎么问用户）；`
-      + `关机：本 run 占着的 acceptkit device release <设备> --run <运行> --shutdown，acceptkit 起的、没人占着的 acceptkit device stop <设备>；`
+      + `关机：本 run 占着的 acceptkit device release <设备> --run <运行> --shutdown，没人占着的 acceptkit device stop <设备>（不是 acceptkit 起的要带 --why 写清是怎么起起来的）；`
+      + '别把被拦的命令交给用户用「!」代跑：那是绕过钩子，台账里就没了这次关机；'
       + `不要删 AVD 锁文件、不要克隆 AVD —— 要新设备请用户加进白名单（acceptkit config add gate.allow …）。不是在做验收：换一台不在验收白名单里的设备。` };
   },
   guard_ask(n) {
@@ -248,24 +284,39 @@ const DECIDE = {
     if (v.decision === 'allow' && hook.event === 'stop') {
       const asks = cards.filter(c => c.kind === 'attention').map(c => c.title).sort().join('|');
       const told = loopBinding(b.root, `told:${b.key}`);
-      if (told?.demand === asks) return v;
+      if (told?.demand === asks) {
+        // 说过了但没起 wait：owner 在看板上答完没人叫醒它。再提醒一次（同一批只一次，免得前台超时一轮轮空转）
+        if (waitAlive(b.root, b.demand) || loopBinding(b.root, `waittold:${b.key}`)?.demand === asks) return v;
+        bindLoop(b.root, `waittold:${b.key}`, asks);
+        return { decision: "continue", reason: `停下之前起 acceptkit wait ${b.demand} --json（宿主能后台跑的放后台）：用户在看板上答完它会返回，你接着测；不起的话用户答完没人接着做。` };
+      }
       bindLoop(b.root, `told:${b.key}`, asks);
       return { decision: 'continue', reason: `停下等用户之前：① 先跑 acceptkit next ${b.demand} --json 看现在的状态（用户可能已经在看板上答过了，别再问一遍）；`
         + `② 你要用户拍板的每件事，都要先记进 acceptkit —— 产品行为 / 范围的决定用 acceptkit plan finding ${b.demand} …（人话写清性质、影响、为什么、选项和后果、推荐），`
-        + `卡住的阻塞用 acceptkit blockers ${b.demand} --set … --ask …；只在聊天里问的，用户在看板上看不到也定不了；③ 然后用中文告诉用户去看板哪里定，再停。` };
+        + `卡住的阻塞用 acceptkit blockers ${b.demand} --set … --ask …；只在聊天里问的，用户在看板上看不到也定不了；③ 起 acceptkit wait ${b.demand} --json 等用户在看板上答（宿主能后台跑命令的放后台，答完它会返回、叫醒你接着测）；④ 然后用中文告诉用户去看板哪里定，再停。` };
     }
     return v.decision === 'allow' ? v : { ...v, reason: `验收 ${b.demand} 还没做完（acceptkit next ${b.demand}）。下一张：${v.reason}` };
   },
 };
 
 // 这个会话绑定的验收：先按会话 id，再按工作目录（拿不到会话 id 的宿主）
-const sessionKey = () => process.env.CLAUDE_CODE_SESSION_ID || process.env.GEMINI_SESSION_ID || null;
+const sessionKey = () => captureSession().session || null;
 function findBinding(n) {
   for (const root of projects()) {
-    if (n.session) { const b = loopBinding(root, n.session); if (b) return { ...b, root }; }
+    if (n.session) {
+      const b = loopBinding(root, n.session);
+      if (b) {
+        // 宿主钩子能拿到最准确的 host + session_id + cwd，顺手刷新需求的最近会话记录供后续唤醒
+        try { recordDemandSession(root, b.demand, { host: n.host, session: n.session, cwd: n.cwd }); } catch { /* 不阻断钩子 */ }
+        return { ...b, root };
+      }
+    }
     const cwd = resolve(n.cwd || process.cwd());
     const b = listLoopBindings(root).find(x => x.key.startsWith('cwd:') && (cwd === x.cwd || cwd.startsWith(x.cwd + sep)));
-    if (b) return { ...b, root };
+    if (b) {
+      try { recordDemandSession(root, b.demand, { host: n.host, session: n.session || null, cwd: n.cwd || b.cwd }); } catch { /* 不阻断钩子 */ }
+      return { ...b, root };
+    }
   }
   return null;
 }
@@ -273,11 +324,29 @@ function findBinding(n) {
 /** acceptkit loop start <需求> | stop | status —— 需要项目（绑定记在项目库里） */
 export async function loopCmd({ pos, opt }, P) {
   const sub = pos[0];
-  const key = sessionKey() || `cwd:${resolve(process.cwd())}`;
+  const ref = captureSession({ host: opt.host ? String(opt.host) : null, session: opt.session ? String(opt.session) : null, cwd: process.cwd() });
+  const key = ref.session || `cwd:${ref.cwd}`;
   if (sub === 'start') {
-    const D = pos[1] || (() => { throw new Error('用法：acceptkit loop start <需求>'); })();
-    bindLoop(P.root, key, String(D), resolve(process.cwd()));
-    return { kind: 'loop', demand: String(D), key: key.startsWith('cwd:') ? key : '本会话', note: `这个会话在验收 ${D}：没做完宿主不会让你停（装了钩子的话）；做完或要停：acceptkit loop stop` };
+    let D = pos[1] ? String(pos[1]) : null;
+    let locatedBy = null;
+    if (!D) {
+      const pack = P.pack || await loadPack(P.root, P.config || {}).catch(() => null);
+      const loc = await locateDemandForCwd(P.root, { cwd: ref.cwd, pack, cfg: P.config || {}, userCfg: readUserConfig() });
+      if (loc.activeMatches.length === 1) {
+        D = loc.activeMatches[0].id;
+        locatedBy = loc.activeMatches[0].reasons.join('；');
+      } else if (loc.activeMatches.length > 1) {
+        throw new Error(`当前工作目录匹配到多条进行中的需求，请显式指定：<需求>\n`
+          + loc.activeMatches.map(m => `  · ${m.id}  ${m.title}（${m.reasons.join('；')}）`).join('\n'));
+      } else {
+        const hist = loc.historicalMatches.length
+          ? `\n   历史绑定过已关闭需求：${loc.historicalMatches.map(m => `${m.id}（${m.status}${m.superseded_by ? ` → ${m.superseded_by}` : ''}）`).join('、')}` : '';
+        throw new Error(`未提供 <需求> 且当前工作目录未绑定进行中的需求（用法：acceptkit loop start <需求>；或先在该 worktree 下 acceptkit plan new）${hist}`);
+      }
+    }
+    bindLoop(P.root, key, D, ref.cwd);
+    recordDemandSession(P.root, D, ref);
+    return { kind: 'loop', demand: D, ...(locatedBy ? { located_by: locatedBy } : {}), key: key.startsWith('cwd:') ? key : '本会话', host: ref.host, note: `这个会话在验收 ${D}：没做完宿主不会让你停（装了钩子的话）；做完或要停：acceptkit loop stop` };
   }
   if (sub === 'stop') {
     // 还有执行者能做的卡片就自己解绑 = 停钩子再也拦不住它，看板上一堆待测却没人在跑（实测：做完用户插进来的一件事就 loop stop，前一天开的三个运行 48 条断言没人管）。
@@ -289,7 +358,8 @@ export async function loopCmd({ pos, opt }, P) {
     if (left.length && why.length < 6) throw new Error(`${b.demand} 还有 ${left.length} 件你能做的事（第一件：${left[0].title}），不能就这么停。`
       + `\n   接着做：acceptkit next ${b.demand} --json`
       + `\n   真要停：acceptkit loop stop --why "<为什么停；用户让停就照抄他的原话>" —— 理由会摆在看板上，owner 看得到是谁、为什么、还剩多少`);
-    if (left.length) recordLoopStop(P.root, b.demand, { session: key, why, left: left.length });
+    recordDemandSession(P.root, b.demand, ref);
+    if (left.length) recordLoopStop(P.root, b.demand, { session: key, host: ref.host, cwd: ref.cwd, why, left: left.length });
     return { kind: 'loop', stopped: unbindLoop(P.root, key), ...(left.length ? { left: left.length, note: '理由已记到看板' } : {}) };
   }
   if (sub === 'status' || !sub) return { kind: 'loop', bindings: listLoopBindings(P.root) };

@@ -19,12 +19,14 @@ import { smokeState, smokeSpec } from './smoke.mjs';
 import { claimWordsOf } from './claims.mjs';
 import { stepInput, caseInputs } from './input-source.mjs';
 import * as CR from './case-review.mjs';
-import { surfacesOfCase } from './plan-gate.mjs';
+import { surfacesOfCase, inheritAnswers } from './plan-gate.mjs';
+import { setProjectJargon } from './jargon.mjs';
 import { latestReviewItems } from './store/db.mjs';
 import { loadConfigSets } from './configsets.mjs';
 import { caseClarity, fillHuman, CLARITY_LABEL, expandHuman, REF_LINE } from './clarity.mjs';
 
 const PROJ = await loadProject();
+setProjectJargon(PROJ.config?.quality?.jargon);
 if (!PROJ.root) { console.error('acceptkit open: 找不到项目（--project / ACCEPTKIT_PROJECT / 项目目录）'); process.exit(1); }
 const ROOT = PROJ.root;
 setCardMarkers(PROJ.config.evidence?.cardMarkers);
@@ -39,23 +41,29 @@ import { fmtObserve, claimGaps, claimExpectIds } from './evidence-gate.mjs';
 const EVID = join(ROOT, 'evidence');
 // 数据模型：需求↔用例多对多（关系在评审单里）；平台适用性算出来；图按身份分类
 import { applicability, fmtApplicability, RUNTIME_PLATFORMS, PLATFORM_LABEL, normalizePlatforms } from './platform.mjs';
-import { loadDemands, allPlans, planCaseSet, demandsReferencing } from './demand-registry.mjs';
+import { loadDemands, allPlans, planCaseSet, demandsReferencing, isDemandActive, demandStatus, DEMAND_STATUS_LABEL } from './demand-registry.mjs';
+import { buildPeerIndex, worktreePeersOf } from './demand-identity.mjs';
+import { loadOptimizeState, pairKey } from './optimize.mjs';
 import { imageKind, appShotsIn, reviewItems, setCardMarkers, assertionGaps, GAP_TEXT, viaOf, VIA_LABEL, staticOnlyRun } from './evidence-gate.mjs';
 import { nextCards, caseStages, STAGES } from './next.mjs';
-import { listLoopBindings, lastLoopStop } from './store/db.mjs';
-import { approvedCases, planDelta, AUTO_RULES, fmtCheck, judgedByCurrent } from './plan-gate.mjs';
+import { listLoopBindings, lastLoopStop, latestAssessment, waitAlive, loadLeases } from './store/db.mjs';
+import { readsHostFile } from './ops.mjs';
+import { approvedCases, planDelta, AUTO_RULES, fmtCheck, judgedByCurrent, UNCOVERED_DISPOSITIONS, normalizeUncovered, uncoveredState } from './plan-gate.mjs';
 import { tunePacks } from './timing.mjs';
 import { CARD_KINDS } from './cards.mjs';
-import { findingProblems, FINDING_KINDS } from './finding-quality.mjs';
+import { findingProblems, FINDING_KINDS, isOwnerFinding } from './finding-quality.mjs';
 import { loadRounds, deriveHistory, demandRecords, resolveState, roundMembers, recordTime, noShotHolders, shotInRound } from './rounds.mjs';
 const arg = k => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : null; };
 const OUT = process.argv.slice(2).find(a => a.endsWith('.html')) || join(ROOT, 'dashboard.html');
 const ASSET_BASE = arg('--asset-base');
 
-const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+// 对象直接 String() 会变成「[object Object]」给 owner 看（12-01 前置条件改成 {text,op_id} 后出过一次）：报出来，取 text 兜住页面
+const escObj = s => { if (s && typeof s === 'object' && !Array.isArray(s)) { console.error(`[dashboard] 把对象当文字渲染了：${JSON.stringify(s).slice(0, 120)}\n${new Error().stack.split('\n').slice(2, 4).join('\n')}`); return s.text ?? JSON.stringify(s); } return s; };
+const esc = s => String(escObj(s) ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const pretty = o => esc(JSON.stringify(o, null, 2));
 const isShot = f => /\.(png|jpe?g)$/i.test(f);
-const ICON = { pass: '✅', fail: '❌', blocked: '⛔', gap: '⚠️', skip: '⏭️', todo: '⬜' };
+// 状态只用一个小圆点表示（颜色在设计层 .d.st-*），不用表情：表情各平台长得不一样，一屏几十个很吵
+const ICON = Object.fromEntries([['pass', '通过'], ['fail', '未通过'], ['blocked', '验不了'], ['gap', '缺口'], ['skip', '跳过'], ['todo', '待测']].map(([k, t]) => [k, `<i class="d st-${k}" title="${t}"></i>`]));
 // 内嵌 base64 有总量预算。没有预算时整张看板会**生成不出来**：
 // 实测一个项目积累到一千多张证据图（单条用例十几 MB 图），
 // 内嵌后 HTML 超过 V8 的字符串上限，看板生成直接 `RangeError: Invalid string length` ——
@@ -277,6 +285,9 @@ const evChip = (x, dir, rv = null) => {
   const missing = local && dir && !existsSync(full);
   const icon = missing ? '⚠️' : isShot(x) ? '📷' : isMachineEvName(x) ? '🧾' : '📄';
   const cls = missing ? 'miss' : isShot(x) ? 'shot' : isMachineEvName(x) ? 'mach' : '';
+  if (!missing && full && isShot(x) && existsSync(full)) {
+    return `<code class="ev shot open" data-img="${esc(imgSrc(x, full))}" title="点开看截图">${icon}${esc(x)}</code>${rvBadge(rv)}`;
+  }
   if (!missing && full && !isShot(x) && existsSync(full)) {
     const id = stashEvidence(x, full);
     return `<code class="ev ${cls} open" data-ev="${id}" title="点开看内容">${icon}${esc(x)}</code>${rvBadge(rv)}`;
@@ -431,7 +442,7 @@ function renderOps() {
             `</li>`).join('') + `</ol>`
         : '';
       const body = stepsHtml + Object.entries(r || {}).filter(([k]) => k !== 'steps').map(([k, v]) =>
-        `<div class="opkv"><code>${esc(k)}</code> ${esc(Array.isArray(v) ? v.join('  ') : String(v))}</div>`).join('');
+        `<div class="opkv"><code>${esc(k)}</code> ${esc(Array.isArray(v) ? v.map(e => e && typeof e === 'object' ? JSON.stringify(e) : String(e)).join('  ') : v && typeof v === 'object' ? JSON.stringify(v) : String(v))}</div>`).join('');
       return `<div class="opplat"><div class="opplat-h">${esc(plat)}${r && r.absent ? ' <span class="bk">缺实现</span>' : ''}</div>${body}</div>`;
     }).join('');
     // 谁引用了这条操作 —— 反向索引，等于 wiki 的「链入页面」
@@ -538,7 +549,7 @@ const TRIG = { real: ['真实', 'tr-real', '经真实用户 / app 路径触发']
 function cfgChip(id) {
   const s = CFGSETS[id];
   if (!s) return `<span class="cfg bad" title="配置集里没有这一份">⚠ ${esc(id)}</span>`;
-  return `<details class="cfg"><summary>⚙ ${esc(s.title || id)} <span class="dim">${s.items.length} 项</span></summary><table class="tbl cfgt">${s.items.map(x =>
+  return `<details class="cfg"><summary>${esc(s.title || id)} <span class="dim">${s.items.length} 项</span></summary><table class="tbl cfgt">${s.items.map(x =>
     `<tr><td><code>${esc(x.key)}</code></td><td><code>${esc(x.value)}</code></td><td>${x.kind === 'mock' ? '<span class="tr tr-mock">mock</span>' : '<span class="dim">环境</span>'}</td><td class="dim">${esc(x.why || '')}</td></tr>`).join('')}</table></details>`;
 }
 function fragmentOf(opId, platform, params = {}) {
@@ -562,18 +573,71 @@ function reviewOf(c) {
 }
 const RV_CLS = { pass: 'ok', fail: 'bad', stale: 'warn', draft: 'warn', incomplete: 'warn', unexecutable: 'bad' };
 const RV_STATE = { missing: '没评', stale: '用例改过要重评', draft: '只有自评、没盲审', low: '低于门槛', ran: '跑过了还是 2 分' };
-function clarityChip(c) {
+// 用例写法盲审（清晰度/可判定性）与「实测执行通过」是两回事：标签一律带「用例」主语，避免和后面的「通过 N」撞词。
+const RV_LABEL = { pass: '用例已过审', stale: '用例评审过期', draft: '用例待盲审', incomplete: '用例未审全' };
+const RV_TIP = {
+  pass: '这条用例本身的清晰度盲审已通过（与实测是否通过无关）',
+  fail: '这条用例本身的写法有未通过盲审的项，点开看详情（与实测结果无关）',
+  stale: '用例内容改动过，需重新做清晰度盲审',
+  draft: '仅有执行者自评，尚未完成独立盲审',
+  incomplete: '用例清晰度盲审尚未覆盖全部节点或预期',
+};
+function clarityChip(c, did = null, { compact = false } = {}) {
+  if (c.retired) {
+    const rt = typeof c.retired === 'object' ? c.retired : { why: String(c.retired || '') };
+    return `<details class="rvchip"><summary><span class="mm-st mm-warn">已退役</span></summary><div class="rv-body">`
+      + `<div><b>退役原因：</b>${esc(String(rt.why || '已过期'))}</div>`
+      + (rt.replaced_by ? `<div style="margin-top:4px"><b>替代用例：</b><code>${esc(rt.replaced_by)}</code></div>` : '')
+      + (rt.at ? `<div class="dim" style="margin-top:4px">退役于 ${esc(String(rt.at).replace('T', ' ').slice(0, 16))}${rt.by ? ` · ${esc(rt.by)}` : ''}</div>` : '')
+      + `</div></details>`;
+  }
   const st = reviewOf(c);
-  if (st.status === 'unexecutable') return `<span class="mm-st mm-bad" title="${esc(String(c.unexecutable.why || c.unexecutable))}">不可执行</span>`;
+  if (st.status === 'unexecutable') {
+    const ux = c.unexecutable && typeof c.unexecutable === 'object' ? c.unexecutable : { why: String(c.unexecutable || '') };
+    const why = String(ux.why || '').trim() || '未填写原因';
+    const meta = [ux.at ? `标记于 ${String(ux.at).replace('T', ' ').slice(0, 16)}` : '', ux.run ? `来源运行 ${ux.run}` : ''].filter(Boolean).join(' · ');
+    // 怎么处理是执行者的事（补齐 / 换成替代用例 / 移出），owner 只看结果：不给他选项、不给命令（12-01 用户：「这个我做不了决策呀」）
+    const done = did ? PLANS.find(p => p.demand === did)?.unexec?.[c.case] : null;
+    const decideHtml = done && done.choice === 'keep' && !(ux.at && done.at < ux.at)
+      ? `<div class="dim" style="margin-top:6px">执行者在补齐，补好就跑：${esc(done.why_choice || '')}</div>`
+      : `<div class="dim" style="margin-top:6px">执行者会处理：补得齐就补齐再跑；已有别的用例验到同样的东西就换掉；这次确实验不了就移出并在报告里列为没覆盖。处理结果记在「批准与改动记录」，不需要你定。</div>`;
+    return `<details class="rvchip"><summary><span class="mm-st mm-bad">不可执行</span></summary><div class="rv-body">`
+      + `<div><b>为什么跑不了：</b>${esc(why)}</div>`
+      + (meta ? `<div class="dim" style="margin-top:4px">${esc(meta)}</div>` : '')
+      + (ux.fix ? `<div style="margin-top:4px"><b>要补：</b>${esc(ux.fix)}</div>` : '')
+      + decideHtml
+      + `</div></details>`;
+  }
   const bad = st.items.filter(i => i.state === 'low' || i.state === 'ran').sort((a, b) => a.score - b.score);
-  const label = st.status === 'fail' ? `评审未过 ${bad.length} 处` : CR.STATUS_LABEL[st.status];
-  const rows = bad.slice(0, 8).map(i => `<li>${esc(i.pos || i.at)} ${esc(CR.DIM_LABEL[i.dim])} <b>${i.score}/3</b>：${esc(String(i.reason || '').slice(0, 140))}${i.fix ? `<div><code>${esc(i.fix)}</code></div>` : ''}</li>`).join('');
+  const label = st.status === 'fail' ? `用例评审未过 ${bad.length} 处` : (RV_LABEL[st.status] || CR.STATUS_LABEL[st.status]);
+  const tip = RV_TIP[st.status] || '';
+  // 同一节点下多条预期命中完全相同原因（如 n1.1 下 E1/E2/E3 共享同一根因）时合并为一行并标出全部受影响预期 ID，
+  // 避免人眼看到一模一样的 3 条重复项；给 AI 执行的 CLI 修复命令收进折叠区，不裸露在首行标题里。
+  const groups = new Map();
+  for (const i of bad) {
+    const pos = i.pos || i.at || '';
+    const key = `${pos}|${i.dim}|${i.score}|${String(i.reason || '').trim()}`;
+    const g = groups.get(key) || groups.set(key, { pos, dim: i.dim, score: i.score, reason: String(i.reason || '').trim(), ats: [], fixes: new Set() }).get(key);
+    if (i.at && i.at !== pos && !g.ats.includes(i.at)) g.ats.push(i.at);
+    if (i.fix) g.fixes.add(i.fix);
+  }
+  const allFixes = [...new Set(bad.map(i => i.fix).filter(Boolean))];
+  const rows = [...groups.values()].slice(0, 8).map(g => {
+    const loc = g.ats.length ? `${g.pos}（${g.ats.join('、')}）` : g.pos;
+    return `<li><b>${esc(loc)}</b> ${esc(CR.DIM_LABEL[g.dim])} <b>${g.score}/3</b>：${esc(g.reason.slice(0, 140))}${g.reason.length > 140 ? '…' : ''}</li>`;
+  }).join('');
+  const fixBox = allFixes.length
+    ? `<details class="rv-fix"><summary class="dim">给 AI 的修复命令（${allFixes.length} 条）</summary><pre class="flist">${esc(allFixes.join('\n'))}</pre></details>` : '';
   const other = Object.entries(st.counts).filter(([k, v]) => v && RV_STATE[k] && k !== 'low' && k !== 'ran').map(([k, v]) => `${RV_STATE[k]} ${v}`).join(' · ');
   const twos = st.items.filter(i => i.state === 'ok' && i.score === 2).length;
-  if (!rows && !other) return `<span class="mm-st mm-${RV_CLS[st.status]}">${esc(label)}</span>${twos ? ` <span class="dim">${twos} 项待跑后补准</span>` : ''}`;
-  return `<details class="rvchip"><summary><span class="mm-st mm-${RV_CLS[st.status]}">${esc(label)}</span></summary>${rows ? `<ol>${rows}</ol>` : ''}${other ? `<div class="dim">${esc(other)}</div>` : ''}${twos ? `<div class="dim">${twos} 项 2 分：待跑后补准</div>` : ''}</details>`;
+  // 在需求页用例列表（compact）里，「用例本身已过审」是正常静默态，不贴标签以免和后面的「通过 N」（实测结果）互相干扰；仅异常状态亮标
+  if (compact && st.status === 'pass' && !rows && !other) {
+    return twos ? `<span class="dim" title="用例本身已过清晰度盲审，有 ${twos} 项 2 分待跑后补准">用例 ${twos} 项待补准</span>` : '';
+  }
+  if (!rows && !other) return `<span class="mm-st mm-${RV_CLS[st.status]}"${tip ? ` title="${esc(tip)}"` : ''}>${esc(label)}</span>${twos ? ` <span class="dim">${twos} 项待跑后补准</span>` : ''}`;
+  return `<details class="rvchip"><summary><span class="mm-st mm-${RV_CLS[st.status]}"${tip ? ` title="${esc(tip)}"` : ''}>${esc(label)}</span></summary><div class="rv-body">${rows ? `<ol>${rows}</ol>` : ''}${other ? `<div class="dim">${esc(other)}</div>` : ''}${twos ? `<div class="dim">${twos} 项 2 分：待跑后补准</div>` : ''}${fixBox}</div></details>`;
 }
-function renderStepView(c, results = {}, dir = null, reviews = null, { evidence = true } = {}) {
+function renderStepView(c, results = {}, dir = null, reviews = null, { evidence = true, howOf = null, weakOf = null } = {}) {
   // 脑图：前置（配置 + 起点）→ 步骤框（一行一个动作，要填的值跟在后面）→ 预期框（一句话 + 结果 + 证据）。
   // 只在不是真实触发时角上标一个小签（注入 / mock / 没说怎么触发）；编号、观测规格这些给执行者的东西不上脑图，在下面完整操作树里
   const caseDefault = typeof c.input === 'string' ? { from: c.input } : c.input || null;
@@ -581,28 +645,50 @@ function renderStepView(c, results = {}, dir = null, reviews = null, { evidence 
   const cfgMock = ids => ids.some(k => (CFGSETS[k]?.items || []).some(x => x.kind === 'mock'));
   // 脑图上只标会影响「信不信这条结论」的两种：注入、mock。没写清怎么触发是用例的毛病，归检查（Q31）管，不上脑图
   const TAG = { injected: ['注入', 'tr-inj'], 'mock-global': ['mock', 'tr-mock'] };
-  const ST = { pass: ['通过', 'ok'], fail: ['未通过', 'bad'], blocked: ['验不了', 'warn'], todo: ['待测', 'dim'], skip: ['跳过', 'dim'], na: ['不适用', 'dim'] };
+  const ST = { pass: ['通过', 'ok'], fail: ['未通过', 'bad'], blocked: ['验不了', 'warn'], gap: ['证据不全', 'warn'], todo: ['待测', 'dim'], skip: ['跳过', 'dim'], na: ['不适用', 'dim'] };
   const par = n => Object.entries(n.params || {}).map(([k, v]) => ` <code>${esc(k)}=${esc(typeof v === 'string' ? v : JSON.stringify(v))}</code>`).join('');
-  const stepLine = n => n.kind === 'group' ? `<div class="mm-l mm-gt">▸ ${esc(n.op || '')}</div>` : n.op_id && OPS[n.op_id]
-    ? `<div class="mm-l">${fragmentOf(n.op_id, c.platform, n.params || {})}${par(n)}${n.op && n.op !== OPS[n.op_id].title ? `<div class="dim">${esc(n.op)}</div>` : ''}</div>`
-    : `<div class="mm-l">${esc(n.op || '')}${par(n)}</div>`;
+  // 前置框和步骤框同一个画法：挂了操作的，写操作名 + 要填的值，下面把人看步骤逐条编号展开（owner 要一眼看到 1、2、3）；
+  // 节点上那句长文案是生成的，有人看步骤时不上看板（owner：「本来也是你生成的，谁才是原话」）。没挂操作的才显示节点文案
+  const preLine = (n, strong = true) => {
+    const o = n.op_id && OPS[n.op_id];
+    if (!o) return `<div class="mm-l">${strong ? `<b>${esc(n.op || '')}</b>` : esc(n.op || '')}${par(n)}</div>`;
+    const human = fillHuman(expandHuman(OPS, n.op_id, new Set(), c.platform), n.params || {});
+    return `<div class="mm-l">${strong ? `<b>${esc(o.title)}</b>` : esc(o.title)}${par(n)}`
+      + (human.length ? `<ol class="mm-presteps">${human.map(x => `<li>${esc(x)}</li>`).join('')}</ol>` : `<div class="dim">${esc(n.op || '')}</div><div class="warnline">这个操作还没写人看的步骤</div>`) + '</div>';
+  };
+  // 不合规的分组（Q43）在看板上就地标出：只在 plan check 里拦，看板照常画，看着像正常分组（owner：「这种分组怎么还有啊」）
+  const groupBad = n => [((n.expect || []).length && !(n.children || []).some(k => k.kind !== 'group')) ? '下面没有步骤，预期对的是哪次输入看不出来' : '', /^[A-Z]{1,2}\d+[A-Z]?\s/.test(String(n.op || '')) ? '名字以编号开头，要写这组在做什么' : ''].filter(Boolean);
+  const stepLine = n => n.kind === 'group' ? `<div class="mm-l mm-gt">▸ ${esc(n.op || '')}${groupBad(n).map(x => `<div class="warnline">这个分组${esc(x)}（Q43，要改）</div>`).join('')}</div>` : preLine(n, false);
   const howLook = e => {
     if (e.judge === 'human') return `<div class="mm-how"><div class="mm-k">操作步骤</div>人看：${esc(e.human_why || '')}</div>`;
     const b = e.observe?.by ? (e.observe.by[c.platform] || Object.values(e.observe.by)[0]) : e.observe;
     if (!b) return '';
     const see = [].concat(e.see || []), human = see.length ? see : (() => { const o = OPS[b.op], r0 = (o?.platforms || {})[c.platform || '']; const own = [].concat(r0?.human || o?.human || []); return own.length ? own : expandHuman(OPS, b.op, new Set(), c.platform); })();
     const params = Object.entries(b.params || {}).filter(([, v]) => !/^(\$\^)?$/.test(String(v)));
-    const mach = `<details class="mach"><summary class="dim">机器怎么判</summary>${b.op ? `<div>观测：<code>${esc(b.op)}</code></div>` : ''}`
+    const mach = `<details class="mach"><summary class="dim">预期校验方式</summary>${b.op ? `<div>观测：<code>${esc(b.op)}</code></div>` : ''}`
       + (params.length ? `<div>${params.map(([k, v]) => `<code>${esc(k)}=${esc(typeof v === 'string' ? v : JSON.stringify(v))}</code>`).join(' ')}</div>` : '')
       + [].concat(b.guard || []).filter(Boolean).map(g => `<div>前提：${esc(fmtCheck(g))}</div>`).join('') + (b.checks || []).map(ch => `<div>通过条件：${esc(fmtCheck(ch))}</div>`).join('') + `</details>`;
-    return `<div class="mm-how"><div class="mm-k">操作步骤</div>${human.length ? `<ol>${human.map(x => REF_LINE.test(String(x).trim()) ? `<li>${fragmentOf(String(x).trim().slice(1), c.platform, b.params || {})}</li>` : `<li>${esc(fillHuman([x], b.params || {})[0])}</li>`).join('')}</ol>` : '<div class="warnline">没写操作步骤：先写大致的（进哪一页、看什么），跑过后改准</div>'}${mach}</div>`;
+    // 只在电脑上读别的步骤写下的结果文件（Q45）：不是要人在 app 上做的操作，也不是从被测端读的 —— 照实标，不画成操作步骤
+    const hostFile = b.op && OPS[b.op] && readsHostFile(OPS[b.op], c.platform, null, b.params || {});
+    return `<div class="mm-how"><div class="mm-k">${hostFile ? '读数（在电脑上读结果文件，不在 app 上操作）' : '操作步骤'}</div>${hostFile ? '<div class="dim">读的是之前步骤写进运行目录的文件；是注入工具自己的回执时不算从被测端读（Q45）</div>' : ''}${human.length ? `<ol>${human.map(x => REF_LINE.test(String(x).trim()) ? `<li>${fragmentOf(String(x).trim().slice(1), c.platform, b.params || {})}</li>` : `<li>${esc(fillHuman([x], b.params || {})[0])}</li>`).join('')}</ol>` : '<div class="warnline">没写操作步骤：先写大致的（进哪一页、看什么），跑过后改准</div>'}${mach}</div>`;
   };
   const expBox = e => {
     const v = results[e.id] || { status: 'todo' }, st = ST[v.status] || ST.todo, ev = (v.evidence || []).length;
-    return `<div class="mm-box mm-exp mm-${st[1]}"><div class="mm-k">预期 <span class="dim">${esc(e.id)}</span></div>`
+    const how = howOf && EB_HOW[howOf(e.id)];
+    const weak = v.status === 'pass' && weakOf ? (weakOf(e.id) || []) : [];
+    const stLbl = weak.length ? '弱通过' : st[0];
+    const stCls = weak.length ? 'warn' : st[1];
+    const actText = String(v.actual || '').trim();
+    const actLbl = v.status === 'blocked' ? '卡在' : v.status === 'gap' ? '缺口' : v.status === 'fail' ? '实际' : '实测';
+    const actLimit = v.status === 'pass' ? 140 : 220;
+    const actHtml = actText ? `<div class="dim mm-act">${actLbl}：${esc(actText.slice(0, actLimit))}${actText.length > actLimit ? '…' : ''}</div>` : '';
+    const gapHtml = v.status === 'gap' && Array.isArray(v.gaps) && v.gaps.length
+      ? `<div class="warnline mm-act">证据缺口：${esc(v.gaps.map(g => GAP_TEXT[g] || g).join('；'))}</div>` : '';
+    const weakHtml = weak.length ? `<div class="warnline mm-act">精度折损：${esc(weak.join('；'))}</div>` : '';
+    return `<div class="mm-box mm-exp mm-${stCls}"><div class="mm-k">预期 <span class="dim">${esc(e.id)}</span></div>`
       + `<div>${esc(e.assert || '').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')}</div>${e.detail ? `<details class="brief"><summary class="dim">依据</summary><div class="brief-full">${esc(e.detail).replace(/\n/g, '<br>')}</div></details>` : ''}` + howLook(e)
-      + `<div class="mm-foot"><span class="mm-st mm-${st[1]}">${st[0]}</span>${evidence && ev ? ` <span class="evs">${v.evidence.slice(0, 2).map(x => evChip(x, dir, rvOf(reviews, e.id, x))).join(' ')}</span>` : ''}`
-      + `${v.actual && v.status === 'fail' ? `<div class="dim">实际：${esc(String(v.actual).slice(0, 120))}</div>` : ''}</div></div>`;
+      + `<div class="mm-foot"><span class="mm-st mm-${stCls}">${stLbl}</span>${how ? ` <span class="tb todo">${esc(how)}</span>` : ''}${evidence && ev ? ` <span class="evs">${v.evidence.slice(0, 3).map(x => evChip(x, dir, rvOf(reviews, e.id, x))).join(' ')}${ev > 3 ? ` <span class="dim">+${ev - 3}</span>` : ''}</span>` : ''}`
+      + `${gapHtml}${weakHtml}${actHtml}</div></div>`;
   };
   const branch = (steps, exps, eff) => {
     const tag = TAG[eff];
@@ -629,7 +715,7 @@ function renderStepView(c, results = {}, dir = null, reviews = null, { evidence 
     };
     (root.children || []).forEach(ch => walk(ch, [], rootEff, cfgs));
     const preTag = TAG[rootEff];
-    return `<div class="mm-g"><div class="mm-box mm-pre">${preTag ? `<span class="tr ${preTag[1]} mm-tag">${preTag[0]}</span>` : ''}<div class="mm-k">前置</div>${cfgs.map(cfgChip).join(' ')}<div class="mm-l"><b>${esc(root.op || '')}</b></div>`
+    return `<div class="mm-g"><div class="mm-box mm-pre">${preTag ? `<span class="tr ${preTag[1]} mm-tag">${preTag[0]}</span>` : ''}<div class="mm-k">前置</div>${cfgs.map(cfgChip).join(' ')}${preLine(root)}`
       + `${root.note ? `<details class="sv-note"><summary class="dim">说明</summary>${esc(root.note)}</details>` : ''}</div><div class="mm-brs">${brs.join('')}</div></div>`;
   });
   return `<div class="mm">${groups.join('')}</div>`;
@@ -638,8 +724,14 @@ function renderStepView(c, results = {}, dir = null, reviews = null, { evidence 
 // ---------- 用例与执行（需求页）：这个需求的全部用例，一页看清「验了多少、过了多少、每条怎么操作、每条结果和证据」 ----------
 // 上面一行总数（含：有几条走真实路径、几条是注入 —— 注入只验了判定那一段，过了也要打折看）；
 // 下面按改动面 → 用例 → 步骤 → 预期；可切「树」/「表格」，可按结果筛、按名字搜。每条预期的结果取这个需求下这条用例最近一次运行。
-const EB_ST = { pass: '通过', fail: '未通过', blocked: '验不了', todo: '待测', skip: '跳过', na: '不适用' };
+const EB_ST = { pass: '通过', fail: '未通过', blocked: '验不了', gap: '证据不全', todo: '待测', skip: '跳过', na: '不适用' };
 const EB_HOW = { observe: '机判', record: '手记', replay: '回放' };
+const ebBadgeCls = k => k === 'pass' ? 'pass' : k === 'fail' ? 'fail' : (k === 'blocked' || k === 'gap') ? 'blk' : 'todo';
+function caseAssertSearch(c) {
+  const parts = [];
+  walkTree(c.tree || [], n => (n.expect || []).forEach(e => parts.push(`${e.id} ${e.assert || ''}`)));
+  return parts.join(' ');
+}
 function renderConfigGroups(plan, runsOf) {
   const groups = new Map(), order = [];
   for (const s of plan?.surfaces || []) for (const name of [...(s.reuse || []), ...(s.new || [])]) {
@@ -650,64 +742,219 @@ function renderConfigGroups(plan, runsOf) {
     const key = ids.join('+') || '（没指定配置）';
     (groups.get(key) || groups.set(key, { ids, items: [] }).get(key)).items.push({ name, c, root, i });
   });
-  return [...groups].map(([key, g]) => {
+  const hasCfg = [...groups.values()].some(g => g.ids.length > 0);
+  const worstOf = st => st.includes('fail') ? 'fail' : st.includes('blocked') ? 'blocked' : st.includes('gap') ? 'gap' : st.includes('todo') ? 'todo' : 'pass';
+  const statBadges = st => {
+    const ct = {}; for (const k of st) ct[k] = (ct[k] || 0) + 1;
+    return Object.entries(ct).map(([k, n]) => `<span class="tb ${ebBadgeCls(k)}">${EB_ST[k] || k} ${n}</span>`).join(' ');
+  };
+  const html = [...groups].map(([key, g]) => {
     const title = g.ids.length ? g.ids.map(id => CFGSETS[id]?.title || id).join(' + ') : key;
-    const body = g.items.map(({ name, c, root, i }) => {
-      const rs = runsOf(name), last = rs[rs.length - 1], res = last?.res?.results || {};
-      const ids = []; (function w(n) { (n.expect || []).forEach(e => ids.push(e.id)); (n.children || []).forEach(w); })(root);
-      const st = ids.map(id => res[id]?.status || 'todo'), worst = st.includes('fail') ? 'fail' : st.includes('blocked') ? 'blocked' : st.includes('todo') ? 'todo' : 'pass';
-      return `<details class="eb-case" data-st="${[...new Set(st)].join(' ')}" data-q="${esc(`${name} ${c.title || ''}`.toLowerCase())}"><summary><span class="eb-st st-${worst}">${ICON[worst] || '·'}</span> <b>${esc(c.title || name)}</b> <code class="dim">${esc(name)} · 分支 n${i + 1}</code> <span class="dim">${st.filter(x => x === 'pass').length}/${st.length} 通过</span> <a class="caselink" href="#run=case:${esc(name)}">↗</a></summary>`
-        + renderStepView({ ...c, config: [], tree: [{ ...root, config: [] }] }, res, last?.dir || null, last?.res?.reviews || null) + '</details>';
+    // 同一条用例的多个分支收成一行：标题只写一次，展开后每个分支用它那一步的文字当标签（以前一条用例 14 个分支就重复 14 遍标题，看不出分支差在哪）
+    const byCase = new Map(); for (const x of g.items) (byCase.get(x.name) || byCase.set(x.name, []).get(x.name)).push(x);
+    const body = [...byCase].map(([name, xs]) => {
+      const c = xs[0].c, rs = runsOf(name), last = rs[rs.length - 1], res = last?.res?.results || {};
+      const howOf = id => [...(last?.res?.timeline || [])].reverse().find(e => e.id === id)?.how;
+      const brs = xs.map(({ root, i }) => { const ids = []; (function w(n) { (n.expect || []).forEach(e => ids.push(e.id)); (n.children || []).forEach(w); })(root);
+        const st = ids.map(id => (res[id]?.status && EB_ST[res[id].status]) ? res[id].status : 'todo'); return { root, i, st }; });
+      const all = brs.flatMap(b => b.st), worst = worstOf(all);
+      const label = root => { const o = root.op_id && OPS[root.op_id]; return o ? `${o.title}${Object.keys(root.params || {}).length ? '：' + Object.values(root.params).map(v => typeof v === 'string' ? v : JSON.stringify(v)).join('，') : ''}` : String(root.op || ''); };
+      // 单分支用例展开即见步骤，不再多套一层折叠（L1/L8）
+      const inner = brs.length === 1
+        ? renderStepView({ ...c, config: [], tree: [{ ...brs[0].root, config: [] }] }, res, last?.dir || null, last?.res?.reviews || null, { howOf })
+        : brs.map(({ root, i, st }) => `<details class="eb-br" data-st="${[...new Set(st)].join(' ')}"><summary><span class="eb-st st-${worstOf(st)}">${ICON[worstOf(st)] || '·'}</span> <code class="dim">n${i + 1}</code> ${esc(label(root).slice(0, 80))} ${statBadges(st)}</summary>`
+          + renderStepView({ ...c, config: [], tree: [{ ...root, config: [] }] }, res, last?.dir || null, last?.res?.reviews || null, { howOf }) + '</details>').join('');
+      return `<details class="eb-case" data-st="${[...new Set(all)].join(' ')}" data-q="${esc(`${name} ${c.title || ''} ${caseAssertSearch(c)}`.toLowerCase())}"><summary><span class="eb-st st-${worst}">${ICON[worst] || '·'}</span> <b>${esc(c.title || name)}</b> ${clarityChip(c, plan?.demand || null, { compact: true })} <code class="dim">${esc(name)}</code> ${brs.length > 1 ? `<span class="dim">${brs.length} 个分支</span> ` : ''}${statBadges(all)} <a class="caselink" href="#run=case:${esc(name)}" title="用例详情">↗</a></summary>${inner}</details>`;
     }).join('');
-    return `<div class="eb-sf"><div class="sfc-h">⚙ ${esc(title)} <span class="dim">${g.items.length} 个用例分支 —— 配好这一份环境，把下面这些一次跑完</span></div>${g.ids.map(cfgChip).join(' ')}${body}</div>`;
+    return `<div class="eb-sf"><div class="sfc-h">${esc(title)} <span class="dim">${byCase.size} 条用例（${g.items.length} 个分支）—— 配好这一份环境，把下面这些一次跑完</span></div>${g.ids.map(cfgChip).join(' ')}${body}</div>`;
   }).join('');
+  return { html, hasCfg };
+}
+// ── 执行精度信号（结合 result.json 与 SQLite 里的 assessRunPost）──
+// 把「通过」分层，避免非真实路径 / 手记未盲审 / 偷换观测读法 / 待升机判混进高可信绿灯。
+const registeredObserveOp = (e, plat) => (e?.observe?.by ? (e.observe.by[plat]?.op || Object.values(e.observe.by).find(b => b?.op)?.op) : e?.observe?.op) || null;
+const allEvReviewedOk = (eid, v, reviews) => {
+  const ev = v?.evidence || [];
+  return ev.length > 0 && ev.every(x => rvOf(reviews, eid, x)?.state === 'ok');
+};
+function runPostSignals(c, last) {
+  const drift = new Map();
+  let apparatusN = 0, escapeN = 0;
+  const upgrade = new Set();
+  if (!last?.res) return { drift, apparatusN, escapeN, upgrade };
+  const res = last.res, plat = res.platform || c?.platform || '';
+  apparatusN = (res.apparatus || []).length;
+  walkTree(c?.tree || [], n => (n.expect || []).forEach(e => {
+    const v = res.results?.[e.id];
+    if (!v) return;
+    const want = registeredObserveOp(e, plat), got = v.observed?.op;
+    if (want && got && want !== got && ['pass', 'fail'].includes(v.status)) drift.set(e.id, { want, got });
+    if (v.status === 'pass' && v.why_manual === 'no_recipe_yet' && !v.observed && !e.observe) upgrade.add(e.id);
+  }));
+  const post = latestAssessment(ROOT, 'run', last.id, 'post');
+  if (post?.items) {
+    for (const it of post.items) {
+      if (it.level === 'ok') continue;
+      if (it.dimension === 'escape') escapeN++;
+      if (it.dimension === 'noise' && apparatusN < 3) apparatusN = 3;
+    }
+  }
+  return { drift, apparatusN, escapeN, upgrade };
+}
+function weakReasonsOf(e, v, { tf, hw, reviews, drift }) {
+  if (!v || v.status !== 'pass') return [];
+  const out = [];
+  if (tf && tf !== 'real') out.push(`非真路径（${(TRIG[tf] || TRIG.unknown)[0]}）`);
+  if (hw !== 'observe' && !allEvReviewedOk(e.id, v, reviews)) out.push('手记未盲审');
+  if (drift) out.push(`换了读法（${drift.want} → ${drift.got}）`);
+  if (v.why_manual === 'no_recipe_yet' && !v.observed && !e.observe) out.push('手记待升机判');
+  return out;
+}
+function renderSurfaceUncovered(did, plan, s) {
+  const items = normalizeUncovered(s);
+  if (!items.length) return '';
+  if (items.length === 1 && items[0].legacy) return `<span class="sfc-unc"><b>没覆盖</b> ${esc(clipStr(items[0].what, 140))}</span>`;
+  const fMap = new Map((plan?.findings || []).map(f => [f.id, f]));
+  const chips = items.map(u => {
+    const f = u.disposition === 'finding' && u.ref ? fMap.get(u.ref) : null;
+    const closed = u.disposition === 'other_proof' ? !!u.ref
+      : u.disposition === 'accepted_risk' ? !!(u.by && u.quote)
+      : u.disposition === 'finding' ? !!(f && (f.decided_by || f.settled)) : false;
+    const cls = closed ? 'ub-ok' : u.disposition === 'capability_gap' ? 'ub-bad' : 'ub-warn';
+    const lbl = u.disposition === 'finding'
+      ? (closed ? `已定 · ${u.ref}` : `待拍板 · ${u.ref}`)
+      : `${UNCOVERED_DISPOSITIONS[u.disposition] || u.disposition}${u.ref ? ` · ${u.ref}` : ''}${u.by ? ` · ${u.by}` : ''}`;
+    const tag = u.disposition === 'finding' && u.ref && !closed
+      ? `<a class="ub ${cls}" href="#run=decide&d=${encodeURIComponent(did)}&f=${encodeURIComponent(u.ref)}">${esc(lbl)}</a>`
+      : `<span class="ub ${cls}">${esc(lbl)}</span>`;
+    return `<span class="ub-item">${tag} ${esc(clipStr(u.what, 90))}${u.impact ? ` <span class="dim">（${esc(clipStr(u.impact, 60))}）</span>` : ''}</span>`;
+  }).join('');
+  return `<div class="ub-list"><b class="dim">没覆盖</b> ${chips}</div>`;
 }
 function renderExecBoard(did, plan, runsOf) {
   const surfaces = plan?.surfaces || [];
-  const tally = { pass: 0, fail: 0, blocked: 0, todo: 0, skip: 0, na: 0 }, trig = { real: 0, 'mock-global': 0, injected: 0, unknown: 0 };
-  const rows = [], blocks = [];
+  const tally = { pass: 0, fail: 0, blocked: 0, gap: 0, todo: 0, skip: 0, na: 0 }, trig = { real: 0, 'mock-global': 0, injected: 0, unknown: 0 };
+  const blockedAt = [];
+  const howTally = { observe: 0, record: 0, replay: 0 };
+  let softPassTotal = 0;
+  const rows = [], blocks = [], seenCases = new Set();
   for (const s of surfaces) {
-    const cs = [...(s.reuse || []), ...(s.new || [])];
+    // 同一改动面内去重：防止一条用例同时出现在 reuse/new 或重复登记时渲染两份、把总数算重
+    const cs = [...new Set([...(s.reuse || []), ...(s.new || [])])];
     const caseBlocks = [];
     for (const name of cs) {
       const c = ALL_CASES[name]; if (!c) { caseBlocks.push(`<div class="dim">${esc(name)}（用例文件不在）</div>`); continue; }
+      const firstSeen = !seenCases.has(name);
+      seenCases.add(name);
       const rs = runsOf(name), last = rs[rs.length - 1], results = last?.res?.results || {};
       const howOf = id => [...(last?.res?.timeline || [])].reverse().find(e => e.id === id)?.how;
       const trigOf = new Map(caseInputs(c, OPS, CFGSETS).map(x => [x.id, x.from]));
-      const ct = { pass: 0, fail: 0, blocked: 0, todo: 0, skip: 0, na: 0 };
+      const sig = runPostSignals(c, last);
+      const weakMap = new Map();
+      const ct = { pass: 0, fail: 0, blocked: 0, gap: 0, todo: 0, skip: 0, na: 0 };
+      let softCt = 0;
+      const qParts = [];
       walkTree(c.tree || [], n => (n.expect || []).forEach(e => {
         const st = results[e.id]?.status && EB_ST[results[e.id].status] ? results[e.id].status : 'todo';
-        tally[st]++; ct[st]++; const tf = trigOf.get(e.id) || 'unknown'; trig[tf]++;
+        const tf = trigOf.get(e.id) || 'unknown';
+        const hw = howOf(e.id);
         const v = results[e.id] || {};
-        rows.push(`<tr class="eb-row" data-st="${st}" data-q="${esc(`${name} ${c.title || ''} ${e.id} ${e.assert || ''}`.toLowerCase())}">`
+        const weak = st === 'pass' ? weakReasonsOf(e, v, { tf, hw, reviews: last?.res?.reviews, drift: sig.drift.get(e.id) }) : [];
+        if (weak.length) { weakMap.set(e.id, weak); softCt++; }
+        ct[st]++; qParts.push(`${e.id} ${e.assert || ''}`);
+        if (!firstSeen) return;
+        tally[st]++; trig[tf]++;
+        if (st === 'blocked') blockedAt.push([name, e.id]);
+        if (weak.length) softPassTotal++;
+        if (st !== 'todo' && hw && hw in howTally) howTally[hw]++;
+        const rowSt = weak.length ? `${st} soft` : st;
+        rows.push(`<tr class="eb-row" data-st="${rowSt}" data-q="${esc(`${name} ${c.title || ''} ${e.id} ${e.assert || ''}`.toLowerCase())}">`
           + `<td><a class="caselink" href="#run=case:${esc(name)}">${esc(c.title || name)}</a><div class="dim"><code>${esc(name)}</code> · ${esc(s.id)}</div></td>`
           + `<td class="eb-op">${esc(String(n.op || '').slice(0, 60))}</td>`
           + `<td><span class="tr ${(TRIG[tf] || TRIG.unknown)[1]}">${(TRIG[tf] || TRIG.unknown)[0]}</span></td>`
           + `<td><code class="aid">${esc(e.id)}</code> ${esc(e.assert || '').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')}</td>`
-          + `<td><span class="eb-st st-${st}">${ICON[st] || '·'} ${EB_ST[st]}</span>${v.actual && st !== 'pass' ? `<div class="dim">${esc(String(v.actual).slice(0, 80))}</div>` : ''}</td>`
-          + `<td class="dim">${esc(EB_HOW[howOf(e.id)] || '')}</td>`
-          + `<td>${(v.evidence || []).length ? `<div class="evs">${v.evidence.slice(0, 1).map(x => evChip(x, last?.dir, rvOf(last?.res?.reviews, e.id, x))).join(' ')}${v.evidence.length > 1 ? ` <span class="dim">+${v.evidence.length - 1}</span>` : ''}</div>` : '<span class="dim">—</span>'}</td></tr>`);
+          + `<td><span class="eb-st st-${weak.length ? 'soft' : st}">${ICON[st] || '·'} ${weak.length ? '弱通过' : EB_ST[st]}</span>${weak.length ? `<div class="warnline">${esc(weak.join('；'))}</div>` : ''}${v.actual && st !== 'pass' ? `<div class="dim">${esc(String(v.actual).slice(0, 120))}${String(v.actual).length > 120 ? '…' : ''}</div>` : ''}</td>`
+          + `<td class="dim">${esc(EB_HOW[hw] || '')}</td>`
+          + `<td>${(v.evidence || []).length ? `<div class="evs">${v.evidence.slice(0, 2).map(x => evChip(x, last?.dir, rvOf(last?.res?.reviews, e.id, x))).join(' ')}${v.evidence.length > 2 ? ` <span class="dim">+${v.evidence.length - 2}</span>` : ''}</div>` : '<span class="dim">—</span>'}</td></tr>`);
       }));
-      const worst = ct.fail ? 'fail' : ct.blocked ? 'blocked' : ct.todo ? 'todo' : 'pass';
-      caseBlocks.push(`<details class="eb-case" data-st="${Object.entries(ct).filter(([, n]) => n).map(([k]) => k).join(' ')}" data-q="${esc(`${name} ${c.title || ''}`.toLowerCase())}">`
-        + `<summary><span class="eb-st st-${worst}">${ICON[worst] || '·'}</span> <b>${esc(c.title || name)}</b> ${clarityChip(c)} <code class="dim">${esc(name)}</code> `
-        + Object.entries(ct).filter(([, n]) => n).map(([k, n]) => `<span class="tb ${k === 'pass' ? 'pass' : k === 'fail' ? 'fail' : 'todo'}">${EB_ST[k]} ${n}</span>`).join(' ')
-        + `${[].concat(c.config || []).map(id => ` <span class="dim">⚙ ${esc(CFGSETS[id]?.title || id)}</span>`).join('')}`
+      const worst = ct.fail ? 'fail' : ct.blocked ? 'blocked' : ct.gap ? 'gap' : ct.todo ? 'todo' : softCt && ct.pass === softCt ? 'soft' : 'pass';
+      const solidCt = Math.max(0, ct.pass - softCt);
+      const stList = Object.entries(ct).filter(([, n]) => n).map(([k]) => k);
+      if (softCt) stList.push('soft');
+      // 互斥展示：通过 = 可信通过，弱通过单列，避免「4 条全是弱通过」同时显示「通过 4」「弱通过 4」让人误以为共 8 条
+      const caseBadges = [
+        ...(solidCt ? [`<span class="tb pass" title="本轮实测通过的预期条数">通过 ${solidCt}</span>`] : []),
+        ...(softCt ? [`<span class="tb blk" title="记了通过但存在非真路径、手记未盲审、换了读法或待升机判">弱通过 ${softCt}</span>`] : []),
+        ...Object.entries(ct).filter(([k, n]) => k !== 'pass' && n).map(([k, n]) => `<span class="tb ${ebBadgeCls(k)}">${EB_ST[k]} ${n}</span>`),
+      ].join(' ');
+      caseBlocks.push(`<details class="eb-case" data-st="${stList.join(' ')}" data-q="${esc(`${name} ${c.title || ''} ${qParts.join(' ')}`.toLowerCase())}">`
+        + `<summary><span class="eb-st st-${worst}">${worst === 'soft' ? '<i class="d st-soft" title="弱通过"></i>' : (ICON[worst] || '·')}</span> <b>${esc(c.title || name)}</b> ${clarityChip(c, did, { compact: true })} <code class="dim">${esc(name)}</code> `
+        + caseBadges
+        + (sig.apparatusN >= 3 ? ` <span class="tb blk" title="取证装置故障次数（事后评价 noise）">装置故障 ${sig.apparatusN} 次</span>` : '')
+        + `${[].concat(c.config || []).map(id => ` <span class="dim">${esc(CFGSETS[id]?.title || id)}</span>`).join('')}`
         + `${last ? ` <span class="dim">· 最近 <code>${esc(last.id)}</code></span>` : ' <span class="dim">· 还没跑</span>'} <a class="caselink" href="#run=case:${esc(name)}" title="用例详情">↗</a></summary>`
-        + renderStepView(c, results, last?.dir || null, last?.res?.reviews || null) + `</details>`);
+        + renderStepView(c, results, last?.dir || null, last?.res?.reviews || null, { howOf, weakOf: id => weakMap.get(id) || [] }) + `</details>`);
     }
-    blocks.push(`<div class="eb-sf"><div class="sfc-h">${esc(s.id)} ${esc(String(s.change || '').split(/\n|。/)[0])}</div>${caseBlocks.join('')}</div>`);
+    const uncHtml = renderSurfaceUncovered(did, plan, s);
+    const bound = (s.risk || uncHtml) ? `<div class="sfc-bound">${s.risk ? `<span class="dim"><b>坏了会怎样</b> ${esc(clipStr(s.risk, 120))}</span>` : ''}${uncHtml}</div>` : '';
+    blocks.push(`<div class="eb-sf"><div class="sfc-h">${esc(s.id)} ${esc(String(s.change || '').split(/\n|。/)[0])}</div>${bound}${caseBlocks.join('')}</div>`);
   }
   const total = Object.values(tally).reduce((a, b) => a + b, 0), done = total - tally.todo;
+  const solidPassTotal = Math.max(0, tally.pass - softPassTotal);
   const pct = n => total ? `${Math.round(n * 1000 / total) / 10}%` : '—';
-  const head = `<div class="eb-head"><div class="eb-big"><b>${pct(done)}</b><span class="dim">已执行 ${done}/${total}</span></div>`
-    + `<div class="eb-tal">${['pass', 'fail', 'blocked', 'skip', 'na', 'todo'].filter(k => tally[k] || ['pass', 'fail', 'todo'].includes(k)).map(k => `<div><span class="eb-st st-${k}">${ICON[k] || '·'} ${EB_ST[k]}</span> <b>${tally[k]}</b> <span class="dim">${pct(tally[k])}</span></div>`).join('')}</div>`
-    + `<div class="eb-tal"><div class="dim">怎么触发</div>${['real', 'mock-global', 'injected', 'unknown'].map(k => `<div><span class="tr ${TRIG[k][1]}">${TRIG[k][0]}</span> <b>${trig[k]}</b></div>`).join('')}`
-    + (trig.injected ? `<div class="dim">注入的只验了判定那一段，过了也要打折看</div>` : '') + `</div></div>`;
-  const bar = `<div class="eb-bar"><button class="eb-v on" data-v="cfg">按配置</button><button class="eb-v" data-v="tree">按用例（策略视角）</button><button class="eb-v" data-v="table">表格</button>`
+  const meterCounts = { pass: solidPassTotal, soft: softPassTotal, fail: tally.fail, blocked: tally.blocked, gap: tally.gap, skip: tally.skip, na: tally.na };
+  const meterLabels = { ...EB_ST, soft: '弱通过' };
+  const SEG = ['pass', 'soft', 'fail', 'blocked', 'gap', 'skip', 'na'];
+  const howTxt = Object.entries(howTally).filter(([, n]) => n).map(([k, n]) => `${EB_HOW[k]} <b>${n}</b>`).join('，');
+  // 「验不了 N」旁边说清卡在哪件事、谁在推、要不要 owner 做什么（12-01 用户：「这里有 7 个验不了，我作为用户应该怎么办」）。
+  // 同一件事常被记成好几条阻塞（解锁条件措辞各异、或写「B1 恢复后重跑」）：按引用的阻塞 / 解锁条件第一句归到一起
+  const whyBlocked = (() => {
+    if (!blockedAt.length) return '';
+    const all = inheritAnswers(Object.values(BLOCKERS).flat().filter(b => b.demand === did && !b.resolved));
+    const byId = new Map(all.map(b => [b.id, b]));
+    const head1 = s => String(s || '').split(/[，,；;。：:]/)[0].trim();
+    const rootOf = b => { const ref = /\bB(\d+)\b/.exec(b.unlock || ''); const r = ref && byId.get(`B${ref[1]}`); return r && r !== b ? r : b; };
+    const groups = new Map();
+    for (const [cn, eid] of blockedAt) {
+      const b = all.filter(x => x.case === cn && x.expect === eid).pop();
+      const root = b ? rootOf(b) : null, key = root ? head1(root.unlock) || root.id : '';
+      const g = groups.get(key) || groups.set(key, { root, bs: [], n: 0 }).get(key); g.n++; if (b) g.bs.push(b);
+      // 用最早记的那条讲原因：后记的常是「撤回 / 重跑时」顺手记的，说明写的是过程不是原因
+      if (root && g.root && Number(root.id.slice(1)) < Number(g.root.id.slice(1))) g.root = root;
+    }
+    // 同一个原因（根阻塞说明的第一句）的几组再并一次
+    const merged = new Map();
+    for (const g of groups.values()) { const k = g.root ? head1(g.root.text) : ''; const m = merged.get(k) || merged.set(k, { root: g.root, bs: [], n: 0 }).get(k); m.n += g.n; m.bs.push(...g.bs); }
+    const aiLive = listLoopBindings(ROOT).some(b => b.demand === did && !b.key.startsWith('told:')) || waitAlive(ROOT, did);
+    const blkOpt = loadOptimizeState(ROOT).blockers?.[did] || null;
+    const rows = [...merged.values()].map(g => {
+      if (!g.root) return `<div><b>${g.n} 条</b>没记卡在哪：${aiLive ? '执行者正在补记，不用你做什么' : '当前无 AI 在跑，待执行者恢复后补记'}</div>`;
+      const waitOwner = g.bs.some(b => b.reported && !b.answer);
+      const answered = g.bs.some(b => b.answer);
+      const who = waitOwner ? '<b>需要你拍板</b>：已上升到上面「等你处理」里，一次答完'
+        : answered ? (aiLive ? '执行者在推，<b>不用你做什么</b>（你已答过让它处理）' : '执行者在推，<b>不用你做什么</b>（你已答过；恢复 AI 会话后会按答复重测）')
+        : blkOpt?.status === 'running' ? '⚙ <b>正在后台研判</b>是否需要你拍板…'
+        : aiLive ? '执行者正在处理，<b>不用你做什么</b>'
+        : '<b>当前无 AI 在跑</b>（若属工具能力缺口，需恢复 AI 会话处理；若属外部阻塞，系统会在后台自动上升到「等你处理」）';
+      return `<div><b>${g.n} 条</b>卡在：${esc(clipStr(head1(g.root.text) || g.root.text, 60))}。要等：${esc(clipStr(head1(g.root.unlock), 60))}。${who}</div>`;
+    });
+    return `<div class="eb-why">${rows.join('')}</div>`;
+  })();
+  const head = `<div class="eb-head"><div class="eb-prog"><div class="eb-num"><b>${done}</b><span>/ ${total} 条已执行（${pct(done)}）</span></div>`
+    + `<div class="eb-meter" role="img" aria-label="已执行 ${done}/${total}">${SEG.filter(k => meterCounts[k]).map(k => `<i class="st-${k}" style="width:${total ? meterCounts[k] * 100 / total : 0}%" title="${meterLabels[k]} ${meterCounts[k]}"></i>`).join('')}</div>`
+    + `<ul class="eb-leg">${[...SEG, 'todo'].filter(k => (k === 'todo' ? tally.todo : meterCounts[k]) || ['pass', 'fail', 'todo'].includes(k)).map(k => {
+        const n = k === 'todo' ? tally.todo : meterCounts[k];
+        const tip = k === 'soft' ? ' title="记了通过但存在非真路径、未盲审手记、换了读法或待升机判"' : '';
+        return `<li${tip}><i class="d st-${k}"></i>${meterLabels[k]}<b>${n}</b></li>`;
+      }).join('')}</ul></div>`
+    + `<div class="eb-trig"><div>怎么触发：${['real', 'mock-global', 'injected', 'unknown'].filter(k => trig[k]).map(k => `<span class="${k === 'real' ? '' : 'warn'}" title="${esc(TRIG[k][2])}">${TRIG[k][0]} <b>${trig[k]}</b></span>`).join('，') || '还没有'}</div>`
+    + (howTxt ? `<div>怎么判的：${howTxt}</div>` : '')
+    + (trig.injected ? `<div class="warn">注入的只验了判定那一段，过了也要打折看</div>` : '') + `</div></div>` + whyBlocked;
+  const cfg = renderConfigGroups(plan, runsOf);
+  const bar = `<div class="eb-bar"><div class="eb-seg" role="tablist"><button class="eb-v on" data-v="tree">按改动面</button>${cfg.hasCfg ? '<button class="eb-v" data-v="cfg">按配置</button>' : ''}<button class="eb-v" data-v="table">表格</button></div>`
     + `<input class="eb-q" placeholder="搜用例名、编号、断言"/>`
-    + `<select class="eb-f"><option value="">全部结果</option>${Object.keys(EB_ST).map(k => `<option value="${k}">${EB_ST[k]}</option>`).join('')}</select></div>`;
-  return `<div class="eb" data-did="${esc(did)}">${head}${bar}<div class="eb-cfg">${renderConfigGroups(plan, runsOf)}</div><div class="eb-tree" hidden>${blocks.join('')}</div>`
+    + `<select class="eb-f"><option value="">全部结果</option>${Object.keys(EB_ST).map(k => `<option value="${k}">${EB_ST[k]}</option>`).join('')}<option value="soft">弱通过</option></select></div>`;
+  return `<div class="eb" data-did="${esc(did)}">${head}${bar}<div class="eb-tree">${blocks.join('')}</div>${cfg.hasCfg ? `<div class="eb-cfg" hidden>${cfg.html}</div>` : ''}`
     + `<div class="eb-table" hidden><table class="tbl"><thead><tr><th>用例</th><th>步骤</th><th>怎么触发</th><th>预期</th><th>结果</th><th>怎么判的</th><th>证据</th></tr></thead><tbody>${rows.join('')}</tbody></table></div></div>`;
 }
 
@@ -833,7 +1080,7 @@ function renderExecPanel(ex, first) {
       : `<span class="appr wait">⚠️ 未批准</span><span class="dim">评审单 v${esc(String(plan.revision))} 还没过闸</span>`;
 
   return `<section class="panel" data-k="${esc(ex.session)}" ${first ? '' : 'hidden'}>
-    <div class="phead"><h1>${esc(ex.demand.title)}</h1><button class="copylink" data-k="${esc(ex.session)}">🔗 复制链接</button></div>
+    <div class="phead"><h1>${esc(ex.demand.title)}</h1><button class="copylink" data-k="${esc(ex.session)}">复制链接</button></div>
     <div class="whole st-${whole.agg}">
       <div class="whole-h"><span class="dot ${statusClass(whole.agg)}"></span><b>整轮状态：${esc(wholeTxt)}</b>
         <span class="pstat">${tallyBadges(whole.tally)}</span>
@@ -1012,7 +1259,13 @@ function renderCaseDetail(c) {
   const runs = (c._runs || []).slice().sort((a, b) => a.id.localeCompare(b.id));
   const last = runs[runs.length - 1];
   let nodes = 0; walkTree(c.tree || [], () => nodes++);
-  const pre = (c.preconditions || []).map(x => `<li>${esc(x)}</li>`).join('');
+  // 前置条件两种存法：老用例是字符串；clarify --precondition-set 写成 { text, op_id? | manual: { why } }
+  const pre = (c.preconditions || []).map(x => {
+    if (!x || typeof x !== 'object') return `<li>${esc(x)}</li>`;
+    const how = x.op_id ? ` <span class="dim">· 由操作 <code>${esc(x.op_id)}</code> 建立</span>`
+      : x.manual ? ` <span class="dim">· 人工确认：${esc(x.manual.why || '')}</span>` : '';
+    return `<li>${esc(x.text || JSON.stringify(x))}${how}</li>`;
+  }).join('');
   const cls = Object.entries(c.classifications || {})
     .map(([k, vs]) => `<code class="tag">${esc(k)}: ${esc((vs || []).join(' / '))}</code>`).join(' ');
   // 规格页不带实际/证据，所以每一行必须能点进那次执行的面板（证据在那里），否则是死路。
@@ -1039,7 +1292,7 @@ function renderCaseDetail(c) {
   const spec = renderTree(c.tree || [], latest, {}, '', 'n', c.platform || '');
   return `<section class="panel" data-k="case:${esc(c.case)}" hidden>
     <div class="phead"><h1>${esc(c.title || c.case)}</h1>
-      <button class="copylink" data-k="case:${esc(c.case)}">🔗 复制链接</button></div>
+      <button class="copylink" data-k="case:${esc(c.case)}">复制链接</button></div>
     <div class="meta"><code>${esc(c.case)}</code>
       · 被引用于 ${(c._demandIds || []).length ? c._demandIds.map(d => `<a class="caselink" href="#run=${esc(d)}"><code>${esc(d)}</code></a>`).join(' ') : '<span class="dim">（没有评审单引用）</span>'}
       ${c.origin?.id ? `· 出处 <code>${esc(c.origin.id)}</code>` : ''}
@@ -1049,7 +1302,7 @@ function renderCaseDetail(c) {
     ${renderIncludes(c)}
     ${c.why ? `<div class="rule"><b>为什么要有这条用例</b><div>${esc(c.why)}</div></div>` : ''}
     ${c.rule ? `<div class="rule"><b>判定依据</b><div class="dim">写用例的人定的：预期从哪来、什么情况算失败</div><div>${esc(c.rule)}</div></div>` : ''}
-    ${renderClaimMap(c)}
+    ${renderClaimMap(c, latest)}
     ${pre ? `<h3>前置条件</h3><ul class="pre">${pre}</ul>` : ''}
     ${cls ? `<h3>覆盖切面</h3><div>${cls}</div>` : ''}
     <h3>步骤</h3>
@@ -1258,6 +1511,7 @@ function findingStatus(f) {
   if (f.decided_by) return ['已定', 'ok'];
   if (f.settled) return [`执行者已收口 · ${SETTLED_LABEL[f.settled.kind] || f.settled.kind}${f.settled.ref ? ` → ${f.settled.ref}` : ''}（owner 可推翻）`, 'self'];
   if (/^执行者|自决|执行者按/.test(String(f.decide || ''))) return ['执行者自决（owner 可推翻）', 'self'];
+  if (!isOwnerFinding(f)) return [`执行者的活（${f.kind === 'env' ? '环境' : '用例 / 工具'}问题，不用你定）`, 'self'];
   return ['待 owner 定', 'bad'];
 }
 function findingConclusion(f) {
@@ -1388,7 +1642,7 @@ function approvalDetail(plan, added, kept) {
     return `<div class="apcase"><b>${esc(cs.title || c)}</b> <code class="dim">${esc(c)}</code>
       ${sf ? `<div><span class="dim">改动面</span> ${esc(sf.id)}：${esc(sf.change || '')}</div>` : ''}
       ${cs.why ? `<div><span class="dim">为什么要验</span> ${esc(clipStr(cs.why, 400))}</div>` : ''}
-      ${(cs.preconditions || []).length ? `<div><span class="dim">跑它需要</span><ul>${[].concat(cs.preconditions).map(x => `<li>${esc(clipStr(x, 200))}</li>`).join('')}</ul></div>` : ''}
+      ${(cs.preconditions || []).length ? `<div><span class="dim">跑它需要</span><ul>${[].concat(cs.preconditions).map(x => `<li>${esc(clipStr(typeof x === 'object' ? x?.text : x, 200))}</li>`).join('')}</ul></div>` : ''}
       <details><summary>要验的 ${asserts.length} 条断言</summary><ol class="apas">${asserts.map(a => `<li>${esc(clipStr(a, 220))}</li>`).join('')}</ol></details></div>`;
   };
   const form = DECIDE_URL ? `<form class="ap" data-d="${esc(plan.demand)}">
@@ -1434,9 +1688,40 @@ function trustOf(st) {
   }
   return t;
 }
-const KIND_CN = { attention: '等人回答', plan_draft: '评审单待改', finding_unclear: 'finding 待补写', blocker_own: '执行者自己的能力缺口', round_stale: '被测代码变了',
-  device_needed: '缺设备', step_todo: '步骤待截图', expect_todo: '断言待判', rejected: '复核驳回待补', review_due: '证据待复核', report_due: '待出报告',
-  run_needed: '待开新运行', smoke_needed: '待冒烟', device_changed: '设备变了待核对', smoke_env: '冒烟待查环境', smoke_failed: '冒烟没过', shot_missing: '待重测补截图', run_misfiled: '挂错需求', stalled: '运行停滞' };
+const KIND_CN = { attention: '等人回答', owner_answered: '照你的答复做', unexec_due: '跑不了的用例待处理', pre_due: '前提待核', proposal_due: '测法建议待定', unexec_fix: '补齐后再跑', handover_due: '旧需求用例交接', plan_draft: '评审单待改', replay_due: '待回放缓存', case_review_due: '用例待评审',
+  case_rereview_due: '用例待跑后复评', case_edit_due: '用例改动待登记', trigger_consult: '非真实触发待查',
+  finding_unclear: 'finding 待补写', finding_own: '执行者自修项', blocker_own: '执行者自己的能力缺口',
+  blocker_unasked: '阻塞待整理提问', round_stale: '被测代码变了', scope_due: '改动待研究', scope_audit_due: '删段五问待答',
+  scope_chain_due: '调用链待认领', evidence_gap: '证据待补齐', device_needed: '缺设备', step_todo: '步骤待截图',
+  expect_todo: '断言待判', rejected: '复核驳回待补', review_due: '证据待复核', report_due: '待出报告', observe_upgrade_due: '手记待升机判',
+  run_needed: '待开新运行', smoke_needed: '待冒烟', device_changed: '设备变了待核对', smoke_env: '冒烟待查环境',
+  smoke_failed: '冒烟没过', shot_missing: '待重测补截图', run_misfiled: '挂错需求', stalled: '运行停滞' };
+// 一张 blocker 卡片里可能合并了多条断言（blockers: [B1, B2, B3]）：计数和 --ack 都按展开后的全集算
+const blockerIds = cs => [...new Set(cs.flatMap(c => (c.blockers?.length ? c.blockers : [c.blocker]).filter(Boolean)))];
+const blockerCount = cs => { const ids = blockerIds(cs); return ids.length || cs.length; };
+const blockerGroups = cs => [...cs.reduce((m, c) => { const k = String(c.question || '').trim(); (m.get(k) || m.set(k, []).get(k)).push(c); return m; }, new Map())];
+function blockerForm(did, cs) {
+  const c0 = cs[0], bids = blockerIds(cs).join(',');
+  return DECIDE_URL
+    ? `<form class="ak" data-d="${esc(did)}" data-b="${esc(bids)}"><div class="ak-opts">${(c0.options || []).map(o => `<label class="ako"><input type="radio" name="pick" value="${esc(o)}"> <span>${esc(o)}</span></label>`).join('')}</div><div class="ak-foot"><textarea name="note" rows="1" placeholder="补一句（不在选项里的也可以直接写）"></textarea><button>记下答复</button> <span class="ap-msg dim"></span></div></form>`
+    : (c0.options || []).map(o => `<div>${esc(o)}</div>`).join('');
+}
+// 卡片自带「怎么答」的（提问、测法建议、跑不了的用例……，见 core/cards.mjs answerItem）：照卡片画，选项序号和原话交给服务端，
+// 服务端从现算的卡片里取命令。看板不再为每种问题单写一套，新加的种类自动能在这里答
+const ANSWER_TK = { asks: '回答', handover_drop: '确认缩范围' };
+const ANSWER_GROUP = { asks: '个问题等你答', handover_drop: '条旧用例放弃待确认' };
+function answerBlock(did, c, it) {
+  const lines = String(it.question || '').split('\n').filter(Boolean);
+  const opts = (it.options || []).map((o, i) => `<label class="ako"><input type="radio" name="pick" value="${i}"> <span><b>${esc(o.label)}</b>${o.effect ? ` <span class="dim">${esc(o.effect)}</span>` : ''}</span></label>`).join('');
+  const form = DECIDE_URL
+    ? `<form class="aw" data-d="${esc(did)}" data-k="${esc(it.key)}" data-pick="${esc(it.pick || '')}"><div class="ak-opts">${opts}</div><div class="ak-foot"><textarea name="note" rows="1" placeholder="${it.pick === 'required' ? '补一句（可不写）' : '补一句（不在选项里的也可以直接写）'}"></textarea><button>定了</button> <span class="ap-msg dim"></span></div></form>`
+    : (it.options || []).map(o => `<div>${esc(o.label)}：${esc(o.effect || '')}</div>`).join('');
+  return `<details class="ctree sfnode dz dz-inline"><summary><span class="tk">${ANSWER_TK[c.subject] || '回答'}</span> <b>${esc(clipStr(lines[lines.length - 1] || '', 56))}</b><span class="dz-act">展开回答</span></summary><div class="ctree-b">`
+    + (lines.length > 1 ? `<div class="dz-row"><div class="dz-q">${lines.slice(0, -1).map(esc).join('<br>')}</div></div>` : '')
+    + (it.context ? `<div class="dz-row"><b>来龙去脉</b><div class="dz-q">${esc(it.context).replace(/\n/g, '<br>')}</div></div>` : '')
+    + (it.recommend ? `<div class="dz-row"><b>执行者推荐</b><div class="dz-q">${esc(it.recommend)}</div></div>` : '')
+    + `<div class="dz-row"><b>你的决定</b><div>${form}</div></div></div></details>`;
+}
 const laneName = t => clipStr(String(t || '').split(/[（(：:；;]/)[0], 42);
 function liveFlow(dr, st, live, waitOwner) {
   const { plan, cards, stages } = live;
@@ -1452,11 +1737,10 @@ function liveFlow(dr, st, live, waitOwner) {
   const kept = approvedCases(plan).size;
   // ---- 能信几成：一行，放最上面 ----
   const t = trustOf(st), concl = st.size - t.todo;
-  const trust = `<div class="trust"><b>${st.size} 条断言能信几成</b>：<span class="t-ok">${t.solid} 条盲审过、有 app 画面</span>${[
+  const trust = `<div class="trust"><b>进度：${st.size} 条断言，${concl} 条有结论</b>${t.todo ? `、${t.todo} 条还没测` : ''}${t.na ? `、${t.na} 条不适用` : ''} <span class="dim">· 有结论的里 ${t.solid} 条经过盲审、有 app 截图，可以直接信</span>${[
     t.self && `<span class="t-warn">${t.self} 条只有执行者自审</span>`, t.unreviewed && `<span class="t-warn">${t.unreviewed} 条还没复核</span>`,
     t.noshot && `<span class="t-bad">${t.noshot} 条没有 app 画面佐证</span>`, t.gap && `<span class="t-bad">${t.gap} 条记了通过但证据不全</span>`, t.cant && `<span class="t-bad">${t.cant} 条验不了</span>`,
-    t.na && `<span class="dim">${t.na} 条不适用</span>`, t.todo && `<span class="dim">${t.todo} 条还没结论</span>`].filter(Boolean).map(x => ' · ' + x).join('')}
-    <span class="dim">（有结论 ${concl} 条）</span></div>`;
+  ].filter(Boolean).map((x, i) => (i ? ' · ' : '<br>要注意：') + x).join('')}</div>`;
   // ---- 等你：一件一行，就地办完 ----
   const asks = [];
   if (n('review')) {
@@ -1466,16 +1750,15 @@ function liveFlow(dr, st, live, waitOwner) {
   // 阻塞按「问的是同一件事」合并：一条用例里十几条断言卡在同一件事上，问题只问一次，答一次覆盖全部
   //（问题原文末尾的「（影响 Bxx/Ey，… 提过）」是每条各自的，去掉再比）
   const bq = cards.filter(c => c.kind === 'attention' && c.subject === 'blocker' && c.question);
-  const qKey = q => String(q).trim();
-  const groups = [...bq.reduce((m, c) => { const k = qKey(c.question); (m.get(k) || m.set(k, []).get(k)).push(c); return m; }, new Map())];
+  const groups = blockerGroups(bq);
   const groupLi = ([q, cs]) => { const cases = [...new Set(cs.map(c => RUN_BY_ID.get(c.run)?.res?.case).filter(Boolean))];
     const c0 = cs[0];
-    return `<li><div><b>${esc(q)}</b></div>${c0.why ? `<div class="dim">为什么问你：${esc(c0.why)}</div>` : ''}<div class="dim">卡住 ${cases.length} 条用例、${cs.length} 条断言：${cases.slice(0, 3).map(c => esc(clipStr(ALL_CASES[c]?.title || c, 40))).join('；')}${cases.length > 3 ? ' 等' : ''}</div>
-      ${c0.recommend ? `<div class="dim">执行者推荐：${esc(c0.recommend)}</div>` : ''}${DECIDE_URL ? `<form class="ak" data-d="${esc(dr.did)}" data-b="${esc(cs.map(c => c.blocker).join(','))}">${(c0.options || []).map((o, i) => `<label class="ako"><input type="radio" name="pick" value="${esc(o)}"> ${esc(o)}</label>`).join('')}<textarea name="note" rows="1" placeholder="补一句（不在选项里的也可以直接写）"></textarea><button>记下答复</button> <span class="ap-msg dim"></span></form>` : (c0.options || []).map(o => `<div>${esc(o)}</div>`).join('')}</li>`; };
+    return `<li><div><b>${esc(q)}</b></div>${c0.why ? `<div class="dim">为什么问你：${esc(c0.why)}</div>` : ''}<div class="dim">卡住 ${cases.length} 条用例、${blockerCount(cs)} 条断言：${cases.slice(0, 3).map(c => esc(clipStr(ALL_CASES[c]?.title || c, 40))).join('；')}${cases.length > 3 ? ' 等' : ''}</div>
+      ${c0.recommend ? `<div class="dim">执行者推荐：${esc(c0.recommend)}</div>` : ''}${blockerForm(dr.did, cs)}</li>`; };
   // 还没写成问题的阻塞不摆给你：那是执行者的活（blocker_unasked 卡片），这里只说一声有多少
   const unasked = cards.filter(c => c.kind === 'blocker_unasked');
   const unaskedN = unasked.reduce((n, c) => n + (c.blockers?.length || 1), 0);
-  if (groups.length) asks.push(`<li><div class="ask-h"><b>答 ${groups.length} 个问题</b> <span class="dim">· 卡住了 ${bq.length} 条断言；每个只挡它涉及的用例，答了执行者照你的话重测</span></div>
+  if (groups.length) asks.push(`<li><div class="ask-h"><b>答 ${groups.length} 个问题</b> <span class="dim">· 卡住了 ${blockerCount(bq)} 条断言；每个只挡它涉及的用例，答了执行者照你的话重测</span></div>
     <ol class="bq">${groups.slice(0, 5).map(groupLi).join('')}</ol>${groups.length > 5 ? `<details class="apd"><summary>另外 ${groups.length - 5} 个问题</summary><ol class="bq" start="6">${groups.slice(5).map(groupLi).join('')}</ol></details>` : ''}</li>`);
   if (waitOwner) asks.push(`<li><div class="ask-h"><b>定 ${waitOwner} 条 finding</b> <span class="dim">· 不挡用例往下走，挡这一轮收口</span> <a class="ny-go" href="#run=decide">去裁定 →</a></div></li>`);
   const pending = unasked.length ? `<div class="meta">另有 ${unasked.length} 个阻塞（卡住 ${unaskedN} 条断言）执行者还在写成你能拍板的问题，写好了会出现在这里</div>` : '';
@@ -1496,12 +1779,12 @@ function liveFlow(dr, st, live, waitOwner) {
   const laneRow = l => {
     const by = Object.fromEntries(COLS.map(k => [k, l.cases.filter(c => os.get(c) === k)]));
     const pct = Math.round(by.done.length / l.cases.length * 100);
-    return `<details class="ln"><summary class="ln-row"><span class="ln-name" title="${esc(l.label)}"><b>${esc(laneName(l.label))}</b></span>
-      ${COLS.map(k => `<span class="ln-c">${cell(by[k], k)}</span>`).join('')}
-      <span class="ln-p"><span class="ln-bar"><i style="width:${pct}%"></i></span>${by.done.length}/${l.cases.length}</span></summary>
-      <div class="ln-body"><div class="ln-full dim">${esc(l.label)}</div>${COLS.map(k => `<div class="ln-cards">${by[k].map(chip).join('')}</div>`).join('')}<span></span></div></details>`;
+    const words = COLS.filter(k => k !== 'done' && by[k].length).map(k => `<span class="ln-w ln-w-${k}">${COL_LABEL[k]} ${by[k].length}</span>`).join('');
+    return `<details class="ln ln2"><summary class="ln2-row"><span class="ln-name" title="${esc(l.label)}"><b>${esc(laneName(l.label) || l.label || l.id)}</b></span>
+      <span class="ln-p"><span class="ln-bar"><i style="width:${pct}%"></i></span>${by.done.length}/${l.cases.length} 完成</span><span class="ln2-w">${words}</span></summary>
+      <div class="ln2-body"><div class="dim">${esc(l.label)}</div>${COLS.filter(k => by[k].length).map(k => `<div class="ln2-grp"><span class="ln2-k">${COL_LABEL[k]}</span>${by[k].map(chip).join('')}</div>`).join('')}</div></details>`;
   };
-  const board = `<div class="lanes"><div class="ln-row ln-head"><span class="ln-name">这次改了什么 <button class="ln-all">全部展开</button></span>${COLS.map(k => `<span class="ln-c">${COL_LABEL[k]} ${n(k)}</span>`).join('')}<span class="ln-p">完成进度</span></div>${lanes.map(laneRow).join('')}</div>`;
+  const board = `<div class="lanes"><div class="ln2-row ln-head"><span class="ln-name">这次改了什么 <button class="ln-all">全部展开</button></span><span class="ln-p">完成</span><span class="ln2-w">还差</span></div>${lanes.map(laneRow).join('')}</div>`;
   const line = `<div class="progline"><b>${names.size} 条用例</b>${COLS.map(k => n(k) ? ` · <button class="flt" data-f="o:${k}">${COL_LABEL[k]} ${n(k)}</button>` : '').join('')} · <button class="flt" data-f="">看全部</button></div>`;
   const busy = [n('running') && `${n('running')} 条正在测`, n('todo') && `${n('todo')} 条等执行者开跑${stuck.size ? `（其中 ${stuck.size} 条开了没跑完）` : ''}`, n('blind') && `${n('blind')} 条证据待复核`].filter(Boolean);
   const them = `<div class="meta">执行者那边：${busy.length ? busy.join(' · ') : '没有要做的'}${n('done') === names.size && !waitOwner ? ' —— 这一轮做完了' : ''}</div>` + idleLine(dr.did, cards);
@@ -1572,7 +1855,7 @@ function renderRoundPanel(dr, i) {
   const shotLine = !mem.records || !ruled.length ? '' : !shots.length
     ? `<div class="rule bad-rule">⚠️ <b>本轮没有一张 app 操作截图</b>（${ruled.length} 个 run 全是文本证据）。违反有效截图规则：验收过程和结果要有真实 app 画面能证明。这一轮的「通过」只有探针日志支撑。</div>`
     : noShotRuns.length ? `<div class="rule bad-rule">⚠️ 本轮 app 操作截图 ${shots.length} 张，但 ${noShotRuns.length} 个 run 一张都没有：${noShotRuns.map(r => `<code>${esc(r)}</code>`).join(' · ')}</div>`
-    : `<div class="meta">这一轮新跑的 ${ruled.length} 个运行截了 ${shots.length} 张 app 画面（继承来的结论有没有画面，看上面「能信几成」）</div>`;
+    : `<div class="meta">这一轮新跑的 ${ruled.length} 个运行截了 ${shots.length} 张 app 画面（继承来的结论有没有画面，看本轮顶部进度摘要）</div>`;
   // 冒烟：这一轮的包过没过冒烟，和用例本身的失败分开说（包没跑通时，用例的 fail 多半是包的问题）
   const smokeLine = Object.keys(PROJ.config.smoke || {}).map(p => {
     const sr = mem.runs.map(r => ({ id: r, r: resById(r) })).filter(x => x.r?.case === `smoke-${p}`)
@@ -1585,7 +1868,7 @@ function renderRoundPanel(dr, i) {
       : `<div class="meta">🚬 本轮冒烟进行中（${esc(p)}，运行 <code>${esc(sm.run)}</code>${sm.todo.length ? `，还没读：${sm.todo.map(esc).join(' ')}` : ''}${sm.env.done ? '' : '，环境还没查'}）</div>`;
   }).join('');
   return `<section class="panel" data-k="${esc(k)}" hidden>
-    <div class="phead"><h1>${esc(dr.demand.title)} · 第 ${rd.seq} 轮（共 ${dr.rf.rounds.length} 轮）</h1><button class="copylink" data-k="${esc(k)}">🔗 复制链接</button></div>
+    <div class="phead"><h1>${esc(dr.demand.title)} · 第 ${rd.seq} 轮（共 ${dr.rf.rounds.length} 轮）</h1><button class="copylink" data-k="${esc(k)}">复制链接</button></div>
     ${roundFlow(dr, i, st, mem)}
     ${smokeLine}
     <div class="whole"><b>按断言数</b> ${tallyBadges(t)}
@@ -1611,7 +1894,11 @@ function renderRoundPanel(dr, i) {
 // 绝大多数是早期需求的历史条目（最早那几轮的，早已不成立）。
 // 全部塞进横幅等于噪音，owner 一眼看不出哪几条是现在要他定的。
 // 还没跑过的新评审单也算活跃：它的 finding 恰恰是开跑前要 owner 定的
-const __activeDids = new Set([...demandRounds.slice(0, 2).map(dr => dr.did), ...planOnlyFresh.map(p => p.demand)]);   // 侧栏已按最近活跃排序
+const DEMANDS_MAP = loadDemands(ROOT);
+const isActiveDid = did => isDemandActive(DEMANDS_MAP.get(did));
+let _peerIndex = null;
+const peerIndex = () => (_peerIndex ||= buildPeerIndex(ROOT, { demandsMap: DEMANDS_MAP, plans: PLANS }));
+const __activeDids = new Set([...demandRounds.filter(dr => isActiveDid(dr.did)).slice(0, 2).map(dr => dr.did), ...planOnlyFresh.filter(p => isActiveDid(p.demand)).map(p => p.demand)]);   // 侧栏已按最近活跃排序
 const pendingAll = allPlans(ROOT).flatMap(p =>
   (p.findings || [])
     .filter(f => findingStatus(f)[1] === 'bad')          // 只有「待 owner 定」这一类
@@ -1633,10 +1920,10 @@ const readyFindings = pendingFindings.filter(f => !findingProblems(f).length);
 const unclearFindings = pendingFindings.filter(f => findingProblems(f).length);
 const pendingByDemand = [...readyFindings.reduce((m, f) => m.set(f.demand, (m.get(f.demand) || 0) + 1), new Map())];
 const decideBanner = pendingFindings.length
-  ? `<div class="needyou">🔻 <a class="ny-go" href="#run=decide"><b>等你定 ${readyFindings.length} 条</b> · 去裁定 →</a>`
+  ? `<div class="needyou"><a class="ny-go" href="#run=decide"><b>等你定 ${readyFindings.length} 条</b></a>`
     + `<span class="dim">${pendingByDemand.map(([d, n]) => `${esc(d)} ${n} 条`).join(' · ')}${unclearFindings.length ? ` · 另 ${unclearFindings.length} 条执行者还在补写` : ''}</span>`
     + readyFindings.slice(0, 2).map(f =>
-        `<a class="ny-item" href="#run=decide&f=${esc(f.id)}" title="${esc(askOf(f))}"><code>${esc(f.id)}</code> ${esc(askOf(f))}</a>`).join('')
+        `<a class="ny-item" href="#run=decide&d=${esc(f.demand)}&f=${esc(f.id)}" title="${esc(askOf(f))}"><code>${esc(f.id)}</code> ${esc(askOf(f))}</a>`).join('')
     + `</div>` : '';
 
 // 裁定页：owner 来这里是要**拍板**。每条按 owner 拍板前要问的顺序摆：
@@ -1647,18 +1934,20 @@ const DECIDE_URL = EV_BASE ? EV_BASE.replace(/\/evidence$/, '/decide') : '';
 const OWNER = ownerIdentity();   // 在看板上点「批准 / 定」的人：这台电脑的主人（管理页面写回时由服务填同一个身份）
 const KIND_SHORT = { product_bug: '产品缺陷', design_gap: '设计缺陷', spec_unclear: '需求没写清', test_defect: '用例/工具的问题', env: '环境问题' };
 const LETTERS = 'ABCDEFGH';
-function decideCard(f, open) {
+function decideCard(f, open, { inline = false } = {}) {
   const opts = f.options || [];
   const rec = String(f.recommend || '');
-  return `<details class="ctree sfnode st-blocked dz" data-f="${esc(f.id)}" data-d="${esc(f.demand)}"${open ? ' open' : ''}><summary>
-      <span class="dot fail"></span><code class="ct-id">${esc(f.id)}</code>
-      <span class="ct-t"><b>${esc(askOf(f))}</b><span class="dim"><span class="kd kd-${esc(f.kind)}">${esc(KIND_SHORT[f.kind] || '')}</span> ${esc(f.what)}${f.at ? ` · ${esc(shortTime(f.at).slice(0, 10))}` : ''}</span></span></summary>
+  const radioName = `${inline ? 'dzi' : 'dz'}-${esc(f.demand)}-${esc(f.id)}`;
+  const sum = inline
+    ? `<span class="tk">定一件事</span> <b>${esc(askOf(f))}</b> <span class="kd kd-${esc(f.kind)}">${esc(KIND_SHORT[f.kind] || '')}</span> <code class="dim">${esc(f.id)}</code><span class="dz-act">展开拍板</span>`
+    : `<span class="dot fail"></span><code class="ct-id">${esc(f.id)}</code><span class="ct-t"><b>${esc(askOf(f))}</b><span class="dim"><span class="kd kd-${esc(f.kind)}">${esc(KIND_SHORT[f.kind] || '')}</span> ${esc(f.what)}${f.at ? ` · ${esc(shortTime(f.at).slice(0, 10))}` : ''}</span></span>`;
+  return `<details class="ctree sfnode st-blocked dz${inline ? ' dz-inline' : ''}" data-f="${esc(f.id)}" data-d="${esc(f.demand)}"${open ? ' open' : ''}><summary>${sum}</summary>
       <div class="ctree-b">
         <div class="dz-row"><b>性质</b><div>${esc(FINDING_KINDS[f.kind] || '')}</div></div>
         <div class="dz-row"><b>影响范围</b><div class="dz-q">${esc(f.impact)}</div></div>
         <div class="dz-row"><b>为什么</b><div class="dz-q">${esc(f.why)}</div></div>
         <div class="dz-row"><b>要你定</b><div class="dz-q">${esc(String(f.decide || ''))}</div></div>
-        <div class="dz-row"><b>选项</b><div class="dz-opts">${opts.map((o, i) => `<label class="dz-opt"><input type="radio" name="dz-${esc(f.demand)}-${esc(f.id)}" value="${LETTERS[i]}" data-label="${esc(o.label)}"${DECIDE_URL ? '' : ' disabled'}>
+        <div class="dz-row"><b>选项</b><div class="dz-opts">${opts.map((o, i) => `<label class="dz-opt"><input type="radio" name="${radioName}" value="${LETTERS[i]}" data-label="${esc(o.label)}"${DECIDE_URL ? '' : ' disabled'}>
           <span><b>${LETTERS[i]}. ${esc(o.label)}</b><span class="dim"> → ${esc(o.effect)}</span></span></label>`).join('')}
           <div class="dz-rec">执行者推荐：${esc(rec)}</div></div></div>
         ${DECIDE_URL ? `<div class="dz-form"><textarea rows="2" placeholder="补充（可不填）；或写下哪里看不懂，点「看不懂，退回」"></textarea>
@@ -1688,13 +1977,12 @@ function renderDecide() {
 
 // 定期优化包（core/timing.mjs）：最新一份的内容原样摆出来，处理完的写着怎么处理的
 const TUNE_LAST = tunePacks(ROOT).at(-1) || null;
-const navTop =
-   `<div class="navsec">资产</div>`
-  + `<button class="nav nav-d" data-k="allcases"><span class="dot pass"></span><span class="nt"><b>📋 用例清单</b><small>${cases.length} 条用例 · 点标题进详情</small></span></button>`
-  + `<button class="nav nav-d" data-k="ops"><span class="dot pass"></span><span class="nt"><b>🧰 操作集</b><small>${Object.keys(OPS).length} 条操作 · 步骤 + 配图</small></span></button>`
-  + (TUNE_LAST ? `<button class="nav nav-d" data-k="tune"><span class="dot ${TUNE_LAST.done ? 'pass' : 'wip'}"></span><span class="nt"><b>🔧 优化包</b><small>${esc(TUNE_LAST.id)} · ${TUNE_LAST.done ? '已处理' : '还没处理'}</small></span></button>` : '')
-  + libs.map(lib => `<button class="nav nav-d" data-k="${lib.key}"><span class="dot pass"></span><span class="nt"><b>📚 ${esc(lib.title)}</b><small>${lib.done}/${lib.total} 常备用例</small></span></button>`).join('')
-  ;
+// 顶部一行标签（业界常见的仓库 / 项目页导航）：名字 + 数字，说明放到悬停提示里。以前是左侧 290px 一整栏，窄窗口里内容被挤得只剩一条
+const tab = (k, label, cnt, tip, cls = '') => `<button class="nav" data-k="${esc(k)}" title="${esc(tip)}"><b>${label}</b>${cnt === '' || cnt == null ? '' : `<span class="cnt ${cls}">${esc(String(cnt))}</span>`}</button>`;
+const navTop = tab('allcases', '用例', cases.length, '全部用例 · 点标题进详情')
+  + tab('ops', '操作集', Object.keys(OPS).length, '操作：步骤 + 配图')
+  + libs.map(lib => tab(lib.key, esc(lib.title), `${lib.done}/${lib.total}`, '常备用例')).join('')
+  + (TUNE_LAST ? tab('tune', '优化包', TUNE_LAST.done ? '' : '待处理', `${TUNE_LAST.id} · ${TUNE_LAST.done ? '已处理' : '还没处理'}`, TUNE_LAST.done ? '' : 'warn') : '');
 
 // 侧栏那颗点 = 面板顶上的 whole 状态，同一套 tallyOf 算出来（按断言，不按用例 verdict）。
 // 两处用两套算法时，侧栏会显示「通过」而面板显示「有验不了的」—— 那种自相矛盾不该存在。
@@ -1705,46 +1993,68 @@ function ownerTodo(did) {
   const plan = PLANS.find(p => p.demand === did), cs = cardsOf(did), out = [];
   if (plan && !cs.some(c => c.kind === 'plan_draft')) {
     const { added } = planDelta(plan), kept = approvedCases(plan).size;
-    if (!plan.approved_at && added.length) out.push(`<b>同不同意把 ${added.length} 条用例加进这次验收</b>${kept ? ` <span class="dim">· 已同意过的 ${kept} 条照常测</span>` : ''}${approvalDetail(plan, added, kept)}`);
+    if (!plan.approved_at && added.length) out.push(`<span class="tk">批准</span><b>同不同意把 ${added.length} 条用例加进这次验收</b>${kept ? ` <span class="dim">已同意过的 ${kept} 条照常测</span>` : ''}${approvalDetail(plan, added, kept)}`);
   }
   for (const f of (plan?.findings || []).filter(f => findingStatus(f)[1] === 'bad' && !findingProblems(f).length))
-    out.push(`<b>定一件事：</b>${esc(askOf(f))} <a class="ny-go" href="#run=decide&f=${esc(f.id)}">去定 →</a>`);
+    out.push(decideCard({ ...f, demand: did }, false, { inline: true }));
   const bq = cs.filter(c => c.kind === 'attention' && c.subject === 'blocker' && c.question);
-  const dr = demandRounds.find(x => x.did === did);
-  if (bq.length) out.push(`<b>答 ${new Set(bq.map(c => String(c.question).trim())).size} 个问题</b> <span class="dim">· 执行者卡住了 ${bq.length} 条断言</span>${dr ? ` <a class="caselink" href="#run=${esc(`round:${did}:${dr.rf.rounds[dr.rf.rounds.length - 1].id}`)}">去答 →</a>` : ''}`);
+  for (const [q, grp] of blockerGroups(bq)) {
+    const cases = [...new Set(grp.map(c => RUN_BY_ID.get(c.run)?.res?.case).filter(Boolean))];
+    const c0 = grp[0];
+    out.push(`<details class="ctree sfnode st-blocked dz dz-inline dz-blk"><summary><span class="tk">回答</span> <b>${esc(q)}</b> <span class="dim">卡住 ${cases.length} 条用例、${blockerCount(grp)} 条断言</span><span class="dz-act">展开答复</span></summary><div class="ctree-b">`
+      + `${c0.why ? `<div class="dz-row"><b>为什么问你</b><div class="dz-q">${esc(c0.why)}</div></div>` : ''}`
+      + `<div class="dz-row"><b>影响用例</b><div class="dim">${cases.slice(0, 4).map(c => esc(clipStr(ALL_CASES[c]?.title || c, 44))).join('；')}${cases.length > 4 ? ' 等' : ''}</div></div>`
+      + `${c0.recommend ? `<div class="dz-row"><b>执行者推荐</b><div class="dz-q">${esc(c0.recommend)}</div></div>` : ''}`
+      + `<div class="dz-row"><b>答复</b><div>${blockerForm(did, grp)}</div></div></div></details>`);
+  }
+  // 同一类超过 3 件收成一组（一个需求可能攒了二十几条测法建议），展开后逐条定；「等你处理 N 件」里这一组算一件
+  const bySub = new Map();
+  for (const c of cs.filter(c => c.kind === 'attention' && c.answer?.length)) for (const it of c.answer) (bySub.get(c.subject) || bySub.set(c.subject, []).get(c.subject)).push(answerBlock(did, c, it));
+  for (const [sub, blocks] of bySub) out.push(blocks.length <= 3 ? blocks.join('') : `<details class="ctree sfnode dz dz-inline"><summary><span class="tk">${ANSWER_TK[sub] || '回答'}</span> <b>${blocks.length} ${ANSWER_GROUP[sub] || '件事等你定'}</b><span class="dz-act">展开逐条定</span></summary><div class="ctree-b aw-group">${blocks.join('')}</div></details>`);
   return out;
 }
 
 // 侧栏：一个需求一行，不管还没跑、在跑还是跑完 —— 点进去永远是同一个需求页（最上面是等你做的事）。
 // 轮次挂在它下面当历史记录；还没跑过的需求只列近 14 天动过的（更早的多半弃用了，link 照样直达）
-const roundItems = dr => dr.rf.rounds.map((rd, i) => ({ rd, i })).reverse().map(({ rd, i }) => {
+// 需求页里的轮次切换：一轮一个标签，只有选中的那一轮取完整详情（round:<需求>:<轮> 面板，按需取）
+const roundTabs = dr => dr.rf.rounds.map((rd, i) => ({ rd, i })).reverse().map(({ rd, i }) => {
     const ti = stTally(dr.states[i]);
-    // 卡片只给「已测 / 总条数」：已测 = 本轮测 + 继承来的（有结论的）；重置待测与从没测过的不算
+    // 标签只给「已测 / 总条数」：已测 = 本轮测 + 继承来的（有结论的）；重置待测与从没测过的不算
     let tested = 0; for (const v of dr.states[i].values()) if ((v.source === 'here' || v.source === 'inherited') && v.status !== 'todo') tested++;
-    const total = dr.states[i].size;
     const code = Object.values(rd.code || {})[0];
-    return `<button class="nav nav-r" data-k="${esc(`round:${dr.did}:${rd.id}`)}"><span class="dot ${statusClass(aggOf(ti))}"></span>
-      <span class="nt"><b>第 ${rd.seq} 轮${Date.parse(rd.opened_at) > 0 ? ` · ${esc(shortTime(rd.opened_at).slice(0, 10))}` : ''}</b>
-      <small>${code ? `${esc(code.branch || '?')} @ ${esc((code.commit || '').slice(0, 8))}` : '代码版本未记录'}</small>
-      <small><b>有结论 ${tested} / 共 ${total} 条</b></small></span></button>`;
+    return `<button class="rtab" data-rk="${esc(`round:${dr.did}:${rd.id}`)}" title="${code ? esc(`${code.branch || '?'} @ ${(code.commit || '').slice(0, 8)}`) : '代码版本未记录'}"><span class="dot ${statusClass(aggOf(ti))}"></span>第 ${rd.seq} 轮${Date.parse(rd.opened_at) > 0 ? ` · ${esc(shortTime(rd.opened_at).slice(0, 10))}` : ''} <small>${tested}/${dr.states[i].size}</small></button>`;
   }).join('');
 const DEMAND_NAV = [...demandRounds.map(dr => ({ did: dr.did, dr, t: Math.max(dr.last, planMtime(dr.did)) })),
   ...planOnlyFresh.map(p => ({ did: p.demand, dr: null, t: planMtime(p.demand) }))].sort((a, b) => b.t - a.t);
-const navDemands = DEMAND_NAV.map(({ did, dr }, di) => {
-  const plan = PLANS.find(p => p.demand === did), todo = ownerTodo(did);
-  const t = dr ? stTally(dr.states[dr.states.length - 1]) : null;
-  const title = dr ? dr.demand.title : (plan?.title || did);
-  const sub = dr ? `测了 ${dr.rf.rounds.length} 轮 · 最近 ${esc(shortTime(new Date(dr.last).toISOString()).slice(0, 10))}` : (plan?.approved_at ? '已批准，还没开跑' : '还没跑');
-  return `<details class="dgrp"${di === 0 ? ' open' : ''} data-did="${esc(did)}" data-latest="${esc(did)}"><summary><span class="dg-tw" title="收起 / 展开这条需求的轮次"></span><span class="dot ${todo.length ? 'wip' : t ? statusClass(aggOf(t)) : 'todo'}"></span><span class="nt"><b>${esc(title)}</b>
-    <small>${esc(did)} · ${sub}</small>${todo.length ? `<small class="t-bad"><b>等你 ${todo.length} 件</b></small>` : ''}
-    ${t ? `<span class="navtally">${tallyBadges(t)}</span>` : ''}</span></summary>
-    <button class="nav nav-r" data-k="${esc(did)}"><span class="dot ${todo.length ? 'wip' : 'pass'}"></span><span class="nt"><b>总览</b><small>${todo.length ? `等你 ${todo.length} 件` : '没有要你做的'}</small></span></button>${dr ? roundItems(dr) : ''}</details>`;
-}).join('');
-const navDecide = pendingFindings.length
-  ? `<div class="navsec">等你定</div><button class="nav" data-k="decide">🔻 待裁定 finding <span class="bs bad">${readyFindings.length}</span></button>`
-  : '';
+const ACTIVE_DEMAND_NAV = DEMAND_NAV.filter(x => isActiveDid(x.did));
+const ARCHIVED_DEMAND_NAV = DEMAND_NAV.filter(x => !isActiveDid(x.did));
+// 需求不在侧栏逐条列：侧栏只有一个「需求」入口，列表是一个面板。
+// 以前侧栏每条需求都要算「等你 N 件」（每条跑一遍 nextCards），52 条需求的项目首屏要等 80 多秒（2026-12-01 实测）；
+// 现在列表随面板按需取，每行的「等你 N 件」再按行异步补（todo:<需求> 片段），首屏不再为没人看的需求算卡片。
+const demandSub = (did, dr, plan) => dr ? `测了 ${dr.rf.rounds.length} 轮 · 最近 ${esc(shortTime(new Date(dr.last).toISOString()).slice(0, 10))}` : (plan?.approved_at ? '已批准，还没开跑' : '还没跑');
+const todoChip = did => { if (!isActiveDid(did)) return ''; const n = ownerTodo(did).length; return n ? `<small class="t-bad"><b>等你 ${n} 件</b></small>` : ''; };
+function renderDemandList() {
+  const rowOf = ({ did, dr }) => {
+    const plan = PLANS.find(p => p.demand === did), t = dr ? stTally(dr.states[dr.states.length - 1]) : null;
+    const dMeta = DEMANDS_MAP.get(did), dst = demandStatus(dMeta);
+    const title = dr ? dr.demand.title : (plan?.title || did);
+    const closedTag = dst === 'active' ? '' : ` <span class="pill wip">${esc(DEMAND_STATUS_LABEL[dst] || dst)}${dMeta?.superseded_by ? ` → ${esc(dMeta.superseded_by)}` : ''}</span>`;
+    return `<a class="dl-row" href="#run=${esc(encodeURIComponent(did))}"${dst !== 'active' ? ' style="opacity:.72"' : ''}><span class="dot ${t ? statusClass(aggOf(t)) : 'todo'}"></span><span class="nt"><b>${esc(title)}</b>${closedTag}
+      <small>${esc(did)} · ${demandSub(did, dr, plan)}</small>${dst === 'active' ? (WORKER ? `<span class="dl-todo" data-did="${esc(did)}"></span>` : todoChip(did)) : ''}
+      ${t ? `<span class="navtally">${tallyBadges(t)}</span>` : ''}</span></a>`;
+  };
+  const activeRows = ACTIVE_DEMAND_NAV.map(rowOf).join('');
+  const archivedHtml = ARCHIVED_DEMAND_NAV.length
+    ? `<details class="sec"><summary><h3>已归档（${ARCHIVED_DEMAND_NAV.length}）</h3> <span class="dim">已结案 / 已被接替 / 已取消的需求</span></summary><div class="dl">${ARCHIVED_DEMAND_NAV.map(rowOf).join('')}</div></details>`
+    : '';
+  return `<section class="panel" data-k="demands" hidden><div class="phead"><h1>需求（${ACTIVE_DEMAND_NAV.length}）</h1><button class="copylink" data-k="demands">复制链接</button></div>
+  <div class="meta">按最近活动排序；还没跑过的只列近 14 天动过的（更早的用 acceptkit link 直达）</div><div class="dl">${activeRows || '<div class="dim">当前没有进行中的需求</div>'}</div>${archivedHtml}</section>`;
+}
+const navDemands = tab('demands', '需求', ACTIVE_DEMAND_NAV.length, '按最近活动排序，点进去选一条');
+const navDecide = pendingFindings.length ? tab('decide', '等你定', readyFindings.length, '待裁定 finding', 'bad') : '';
 // 「等你定」是独立的一节，排在「需求执行记录」标题之前（以前插在标题和需求之间，读起来像需求记录的一部分）
-const nav = navTop + navDecide + `<div class="navsec">需求</div>` + navDemands + '<div style="display:none">' + execs.map(ex => {
+// 用例、操作集这些是 AI 产出、执行时用的资产，owner 很少直接翻：靠右一组、字小一号；主角是需求和等你定
+const nav = navDemands + navDecide + '<span class="navgap"></span><span class="navlbl">AI 产出的资产</span>' + navTop + '<div style="display:none">' + execs.map(ex => {
   const w = sumTallies(ex.cases.map(({ c, rs }) =>
     tallyOf(walkExpects(c.tree || []), rs[rs.length - 1]?.res?.results || {})));
   const sup = ex.supersededBy ? ` · <b style="color:var(--muted)">↻ 已被 ${esc(ex.supersededBy)} 复跑取代</b>` : '';
@@ -1785,58 +2095,262 @@ function autoEditsHtml(plan, did) {
     + Object.entries(st).map(([r, x]) => `<div class="dim">${esc(r)} ${esc(AUTO_RULES[r]?.title || '')}：通过 ${x.n} 次${x.rejected ? `，其中 <b>${x.rejected} 次后来被复核驳回</b>（这条规则放过了不该放的，要收紧）` : ''}</div>`).join('')
     + `</details></div>`;
 }
+const runsOfDemand = did => c => runs.filter(r => r.res?.case === c && (r.res.demand?.id || r.res.demand) === did).sort((a, b) => (a.res.run_seq || 0) - (b.res.run_seq || 0));
+function demandBoard(did) {
+  const plan = PLANS.find(p => p.demand === did);
+  return (plan?.surfaces || []).length ? renderExecBoard(did, plan, runsOfDemand(did)) : '<div class="dim">评审单里还没有用例</div>';
+}
+// 汇总本需求所有最新运行的事后执行精度信号（换读法 / 装置噪音 / 事前漏网 / 待升机判）
+function demandPrecision(did, plan) {
+  const runsOf = runsOfDemand(did);
+  let driftN = 0, noiseRuns = 0, escapeN = 0, upgradeN = 0;
+  for (const name of planCaseSet(plan || {})) {
+    const c = ALL_CASES[name]; if (!c) continue;
+    const rs = runsOf(name), last = rs[rs.length - 1]; if (!last) continue;
+    const sig = runPostSignals(c, last);
+    driftN += sig.drift.size;
+    if (sig.apparatusN >= 3) noiseRuns++;
+    escapeN += sig.escapeN;
+    upgradeN += sig.upgrade.size;
+  }
+  return { driftN, noiseRuns, escapeN, upgradeN };
+}
+function renderBoundarySec(did, plan) {
+  const unc = uncoveredState(plan);
+  if (!unc.open.length && !unc.closed.length) return '';
+  const row = u => {
+    const lbl = u.disposition === 'finding'
+      ? (u.closed ? `已定 · ${u.ref}` : `待拍板 · ${u.ref}`)
+      : `${UNCOVERED_DISPOSITIONS[u.disposition] || u.disposition}${u.ref ? ` · ${u.ref}` : ''}${u.by ? ` · ${u.by}` : ''}`;
+    const cls = u.closed ? 'ub-ok' : u.disposition === 'capability_gap' ? 'ub-bad' : 'ub-warn';
+    const badge = u.disposition === 'finding' && u.ref && !u.closed
+      ? `<a class="ub ${cls}" href="#run=decide&d=${encodeURIComponent(did)}&f=${encodeURIComponent(u.ref)}">${esc(lbl)}</a>`
+      : `<span class="ub ${cls}">${esc(lbl)}</span>`;
+    return `<li><code class="dim">${esc(u.surface)}${u.id ? `/${esc(u.id)}` : ''}</code> ${badge} <b>${esc(u.what)}</b>`
+      + (u.impact ? `<div class="dim">后果：${esc(u.impact)}</div>` : '')
+      + (u.quote ? `<div class="dim">签字原话（${esc(u.by || '')}）：「${esc(u.quote)}」</div>` : '') + `</li>`;
+  };
+  const sub = [
+    unc.open.length ? `未收口盲区 ${unc.open.length} 处` : '',
+    unc.closed.length ? `已兜底 / 已签放行 ${unc.closed.length} 处` : '',
+    unc.legacy.length ? `待结构化旧文本 ${unc.legacy.length} 处` : '',
+  ].filter(Boolean).join(' · ');
+  return `<details class="sec rec" id="bound-${esc(did)}"${unc.open.length ? ' open' : ''}><summary><h3>稳定性边界（未覆盖处置）</h3> <span class="dim">${esc(sub)}</span></summary>`
+    + (unc.open.length ? `<div class="rule"><div class="rk">⚠️ 未收口盲区（${unc.open.length}）—— 合码前需拍板或补能力</div><ul class="ub-ul">${unc.open.map(row).join('')}</ul></div>` : '')
+    + (unc.closed.length ? `<div class="rule"><div class="rk">✅ 已兜底 / 已签放行（${unc.closed.length}）</div><ul class="ub-ul">${unc.closed.map(row).join('')}</ul></div>` : '')
+    + `</details>`;
+}
+// 该需求当前正在占用的设备（未过期的租约，与 device-board 同口径 8h）：让 owner 在需求页一眼看到正绑着哪台机器，不再和「执行会话」混淆
+const LEASE_STALE_MS = 8 * 3600e3;
+function demandActiveDevices(did) {
+  let leases = {};
+  try { leases = loadLeases(ROOT) || {}; } catch { return []; }
+  const allow = PROJ.config.gate?.allow || [];
+  const now = Date.now();
+  const out = [];
+  for (const [udid, l] of Object.entries(leases)) {
+    const ts = Date.parse(l.heartbeat || l.since || '');
+    if (Number.isFinite(ts) && now - ts > LEASE_STALE_MS) continue;
+    const runRec = l.run ? RUN_BY_ID.get(l.run)?.res : null;
+    const runDemand = runRec?.demand?.id || runRec?.demand || null;
+    const match = runDemand ? runDemand === did : String(l.holder || '').includes(did);
+    if (!match) continue;
+    const rawName = String(runRec?.device?.name || '').replace(/\s*▸\s*.*$/, '').trim();
+    const allowNote = allow.find(a => a.kind === 'device' && a.value === udid)?.note || '';
+    const name = rawName || (udid.startsWith('avd:') ? udid.slice(4) : (allowNote.split(/[（(]/)[0].trim() || udid.slice(0, 8)));
+    const plat = PLATFORM_LABEL[l.platform] || l.platform || '';
+    const ageMs = Number.isFinite(ts) ? Math.max(0, now - ts) : null;
+    const age = ageMs === null ? '' : ageMs < 60e3 ? '刚刚活跃' : ageMs < 3600e3 ? `${Math.round(ageMs / 60e3)} 分钟前活跃` : `${Math.round(ageMs / 3600e3)} 小时前活跃`;
+    out.push({ udid, name, plat, age, run: l.run || '', holder: l.holder || '' });
+  }
+  return out;
+}
+// 需求页顶部的 AI Harness 1 行摘要：执行会话活态 + 当前绑定设备 + 证据可信度 + 事后执行精度 + 稳定性边界 + AI 自动改范围入口
+function harnessStrip(did, plan, dr) {
+  const cs = cardsOf(did), parts = [];
+  const left = cs.filter(c => c.kind !== 'attention').length;
+  const on = listLoopBindings(ROOT).filter(b => b.demand === did && !b.key.startsWith('told:'));
+  if (on.length) parts.push(`<span class="hs-tag hs-live" title="当前有 AI 会话通过 acceptkit loop start 推进此需求">▶ AI 执行中 · 会话 <code>${esc(on[0].key.replace(/^cwd:/, '').slice(0, 8))}</code>（队列 ${left} 项）</span>`);
+  else if (waitAlive(ROOT, did)) parts.push(`<span class="hs-tag hs-live" title="执行者正通过 acceptkit wait 等待你在看板答复，答完会自动续跑">⏸ 等待你答复（答完自动续跑）</span>`);
+  else if (left) parts.push(`<span class="hs-tag hs-warn" title="当前没有 AI 会话执行 acceptkit loop start 推进此需求；这与是否占用测试机无关">⏹ 无 AI 会话在跑（队列还剩 ${left} 项）</span>`);
+  else if (dr) parts.push(`<span class="hs-tag hs-ok">✓ 执行者队列已清</span>`);
+  // 设备 ID 直接写出来（12-01 用户：「每一个要跑的用例都要申请设备，这里应该展示设备的 id」）—— 找人放行设备、对账都要它。
+  // 正占着的写「绑定设备」；没人占着就写这个需求最近一次用的那台（一个需求同一平台一台）
+  const act = demandActiveDevices(did);
+  for (const d of act) {
+    const meta = [d.plat, d.age].filter(Boolean).join(' · ');
+    const tip = `当前绑定设备：${d.udid}${d.run ? ` · 运行 ${d.run}` : ''}${d.holder ? ` · ${d.holder}` : ''}`;
+    parts.push(`<span class="hs-tag hs-live" title="${esc(tip)}">绑定设备：${esc(d.name)} <code>${esc(d.udid)}</code>${meta ? `（${esc(meta)}）` : ''}</span>`);
+  }
+  if (!act.length) {
+    const planPlat = plan?.platform && ['ios', 'android'].includes(plan.platform) ? plan.platform : null;
+    const last = new Map();
+    for (const x of RUN_BY_ID.values()) {
+      const r = x.res, dv = r?.device, D = r?.demand?.id || r?.demand;
+      if (D !== did || !dv || typeof dv !== 'object') continue;
+      const id = dv.udid || dv.key || dv.address; if (!id) continue;
+      const at = Date.parse(dv.claimed_at || r.created_at || '') || 0, plat = dv.platform || r.platform || '';
+      if (planPlat && plat && plat !== planPlat) continue;
+      const k = plat || id;
+      if (!last.has(k) || last.get(k).at < at) last.set(k, { id, at, plat, name: String(dv.name || '').replace(/\s*▸\s*.*$/, '').trim() || id, run: x.id });
+    }
+    for (const d of last.values()) parts.push(`<span class="hs-tag" title="最近一次用它的运行：${esc(d.run)}">上次用的设备：${esc(d.name)} <code>${esc(d.id)}</code>${d.plat ? `（${esc(d.plat)}）` : ''}</span>`);
+  }
+  if (dr) {
+    const t = trustOf(dr.states[dr.states.length - 1]);
+    if (t.solid) parts.push(`<span class="hs-tag hs-ok">盲审可信 ${t.solid}</span>`);
+    if (t.unreviewed) parts.push(`<span class="hs-tag hs-warn">待复核 ${t.unreviewed}</span>`);
+    if (t.self) parts.push(`<span class="hs-tag hs-warn">仅自审 ${t.self}</span>`);
+    if (t.gap) parts.push(`<span class="hs-tag hs-bad">证据不全 ${t.gap}</span>`);
+    if (t.noshot) parts.push(`<span class="hs-tag hs-bad">缺 app 截图 ${t.noshot}</span>`);
+  }
+  const prec = demandPrecision(did, plan);
+  if (prec.driftN) parts.push(`<span class="hs-tag hs-warn" title="实跑观测配方与用例登记不一致（assessRunPost consistency）">换读法 ${prec.driftN} 处</span>`);
+  if (prec.noiseRuns) parts.push(`<span class="hs-tag hs-warn" title="取证装置故障 ≥3 次的用例运行（assessRunPost noise）">装置抖动 ${prec.noiseRuns} 条</span>`);
+  if (prec.escapeN) parts.push(`<span class="hs-tag hs-warn" title="事后暴露但事前评审规则没抓到（assessRunPost escape）">事前漏网 ${prec.escapeN} 处</span>`);
+  if (prec.upgradeN) parts.push(`<span class="hs-tag hs-warn" title="记了 --why-manual no_recipe_yet 的手记通过断言">待升机判 ${prec.upgradeN} 条</span>`);
+  const unc = uncoveredState(plan);
+  if (unc.open.length) parts.push(`<a class="hs-tag hs-warn hs-jump" href="#bound-${esc(did)}" data-audit="bound-${esc(did)}">未收口盲区 ${unc.open.length} 处${unc.closed.length ? ` · 已兜底 ${unc.closed.length}` : ''} ↓</a>`);
+  else if (unc.closed.length) parts.push(`<a class="hs-tag hs-ok hs-jump" href="#bound-${esc(did)}" data-audit="bound-${esc(did)}">边界已闭环 ${unc.closed.length} 处 ↓</a>`);
+  const staleReview = [...planCaseSet(plan || {})].map(n => ALL_CASES[n]).filter(Boolean).filter(c => { const s = reviewOf(c).status; return s === 'stale' || s === 'fail'; }).length;
+  if (staleReview) parts.push(`<span class="hs-tag hs-warn">用例评审过期/未过 ${staleReview} 条</span>`);
+  const scopeEdits = (plan?.notices || []).filter(n => n.rules?.length && n.tier === 'scope').length;
+  if (scopeEdits) parts.push(`<a class="hs-tag hs-warn hs-jump" href="#audit-${esc(did)}" data-audit="audit-${esc(did)}">AI 自动改范围 ${scopeEdits} 处 ↓</a>`);
+  return parts.length ? `<div class="hstrip">${parts.join('')}</div>` : '';
+}
 function renderDemandPage(did) {
   const plan = PLANS.find(p => p.demand === did), dr = demandRounds.find(x => x.did === did);
-  const title = dr ? dr.demand.title : (plan?.title || did), todo = ownerTodo(did);
-  const draft = cardsOf(did).find(c => c.kind === 'plan_draft');
-  const todoHtml = `<div class="ask"><div class="ask-h"><b>${todo.length ? `等你 · ${todo.length} 件` : '现在没有要你做的事'}</b></div>${todo.length ? `<ol>${todo.map(x => `<li>${x}</li>`).join('')}</ol>` : ''}</div>`
-    + (draft ? `<div class="dim">执行者还在改评审单（${esc(draft.title)}），改好会出现在上面让你批。</div>` : '');
+  const dMeta = DEMANDS_MAP.get(did), dst = demandStatus(dMeta), active = dst === 'active';
+  const title = dr ? dr.demand.title : (plan?.title || dMeta?.title || did);
+  const cs = cardsOf(did);
+  const todo = active ? ownerTodo(did) : [];
+  const draft = cs.find(c => c.kind === 'plan_draft');
+  const on = listLoopBindings(ROOT).filter(b => b.demand === did && !b.key.startsWith('told:'));
+  const aiLive = on.length > 0 || waitAlive(ROOT, did);
+  const execCards = cs.filter(c => c.kind !== 'attention');
+
+  const peers = active ? worktreePeersOf(ROOT, did, { demandsMap: DEMANDS_MAP, plans: PLANS, peerIndex: peerIndex() }) : [];
+  const newerPeers = peers.filter(p => p.relation === 'newer');
+
+  let todoHtml = '';
+  if (!active) {
+    const supId = dMeta?.superseded_by;
+    const supTitle = supId ? (DEMANDS_MAP.get(supId)?.title || PLANS.find(p => p.demand === supId)?.title || supId) : '';
+    const ho = dMeta?.handover || [];
+    const hoHtml = ho.length
+      ? `<details style="margin-top:8px"><summary>旧用例交接表（${ho.length} 条）</summary><ul class="pre">${ho.map(h => `<li><code>${esc(h.case)}</code> → <b>${esc(h.action)}</b>${h.target ? ` <code>${esc(h.target)}</code>` : ''}${h.why ? ` <span class="dim">（${esc(h.why)}）</span>` : ''}</li>`).join('')}</ul></details>`
+      : '';
+    const icon = dst === 'superseded' ? '↻' : dst === 'completed' ? '✓' : '⏹';
+    const label = dst === 'superseded' && supId
+      ? `此需求已由 <b>${esc(supId)}</b>（${esc(supTitle)}）接替`
+      : `此需求${esc(DEMAND_STATUS_LABEL[dst] || dst)}`;
+    todoHtml = `<div class="rule"><div class="rk">${icon} ${label}${dMeta?.closed_at ? ` <span class="dim">· ${esc(shortTime(dMeta.closed_at))}${dMeta.closed_by ? ` · ${esc(dMeta.closed_by)}` : ''}</span>` : ''}</div>`
+      + (dMeta?.close_why ? `<div class="dim">原因：${esc(dMeta.close_why)}</div>` : '')
+      + (supId ? `<div style="margin-top:8px"><a class="opref" href="#run=${esc(encodeURIComponent(supId))}">前往当前需求 ${esc(supId)} →</a></div>` : '')
+      + hoHtml + `</div>`;
+  } else if (newerPeers.length) {
+    // 同 worktree 已有更新的需求：这是内部状态收敛，由系统后台自动优化（零缩水自动归档，真缩范围只在最新需求里请 owner 拍板）
+    const p0 = newerPeers[0];
+    const optEntry = loadOptimizeState(ROOT).pairs?.[pairKey(did, p0.id)] || null;
+    const pendingDrops = (dMeta?.handover || []).filter(h => h.action === 'dropped' && !h.approved_by);
+    const p0Live = listLoopBindings(ROOT).some(b => b.demand === p0.id && !b.key.startsWith('told:')) || waitAlive(ROOT, p0.id);
+    if (pendingDrops.length) {
+      todoHtml = `<div class="rule"><div class="rk">↻ 自动对账已完成：有 <b>${pendingDrops.length}</b> 条旧用例在 ${esc(p0.id)} 中未承接，请前往 ${esc(p0.id)} 拍板</div>`
+        + `<div class="dim">其余旧用例已自动落账；只有这 ${pendingDrops.length} 条涉及验证范围缩水，到 ${esc(p0.id)} 确认后本需求会自动归档。</div>`
+        + `<div style="margin-top:8px"><a class="opref" href="#run=${esc(encodeURIComponent(p0.id))}">前往 ${esc(p0.id)} 确认差异 →</a> <b>${esc(p0.title)}</b></div>`
+        + `</div>`;
+    } else if (optEntry?.status === 'running') {
+      todoHtml = `<div class="rule"><div class="rk">⚙ 正在后台自动整理内部状态（对比 ${esc(did)} → ${esc(p0.id)} 用例覆盖）…</div>`
+        + `<div class="dim">系统正在后台逐条核对旧用例去向。无覆盖缩水会自动把本需求归档并切到 ${esc(p0.id)}；若有真正未承接的验证点，只会把那条差异交到 ${esc(p0.id)} 请你拍板。页面会自动刷新，你无需在这里操作。</div>`
+        + `<div style="margin-top:8px"><a class="opref" href="#run=${esc(encodeURIComponent(p0.id))}">直接看 ${esc(p0.id)} →</a> <b>${esc(p0.title)}</b></div>`
+        + `</div>`;
+    } else if (optEntry?.status === 'failed' || optEntry?.status === 'skipped') {
+      const why = optEntry.status === 'failed' ? `后台自动对账暂未完成（${optEntry.error || '未知错误'}）` : '当前环境未检测到可用的自动对账宿主';
+      todoHtml = `<div class="rule"><div class="rk">↻ 同 worktree 已有更新的需求 <b>${esc(p0.id)}</b> · ${esc(why)}</div>`
+        + `<div class="dim">${p0Live ? `${esc(p0.id)} 的执行者正在跑，会自动接手完成对账。` : `可在终端运行 <code>acceptkit demand optimize ${esc(did)} --force</code> 重新自动整理，或直接前往 ${esc(p0.id)}。`}</div>`
+        + `<div style="margin-top:8px"><a class="opref" href="#run=${esc(encodeURIComponent(p0.id))}">前往 ${esc(p0.id)} →</a> <b>${esc(p0.title)}</b> <span class="dim">（${esc(p0.reasons.join('；'))}${p0.approved ? ' · 已批准' : ''}）</span></div>`
+        + `</div>`;
+    } else {
+      todoHtml = `<div class="rule"><div class="rk">↻ 同 worktree 已有更新的需求 <b>${esc(p0.id)}</b> —— 内部状态待自动整理收口</div>`
+        + `<div class="dim">${p0Live ? `${esc(p0.id)} 的执行者正在推进，也会同步完成旧用例对账。` : '无需你手动归档：看板服务会自动在后台比对旧用例覆盖并收口，只有真正缩范围时才会到 ' + esc(p0.id) + ' 请你拍板。'}</div>`
+        + `<div style="margin-top:8px"><a class="opref" href="#run=${esc(encodeURIComponent(p0.id))}">前往 ${esc(p0.id)} →</a> <b>${esc(p0.title)}</b> <span class="dim">（${esc(p0.reasons.join('；'))}${p0.approved ? ' · 已批准' : ''}）</span></div>`
+        + `</div>`;
+    }
+  } else if (todo.length) {
+    todoHtml = `<div class="ask"><div class="ask-h"><b>等你处理 ${todo.length} 件</b>${waitAlive(ROOT, did) ? '<span class="dim">执行者在等你答，答完会自动接着测</span>' : ''}</div><ol>${todo.map(x => `<li>${x}</li>`).join('')}</ol></div>`
+      + (draft && aiLive ? `<div class="dim">执行者还在补评审单，补好会出现在上面让你批。</div>` : '');
+  } else if (!aiLive && execCards.length) {
+    // 诚实呈现停摆态：没有 AI 在跑且队列还有积压时，绝不误导 owner 说「执行者还在补评审单」
+    const topItems = execCards.slice(0, 4).map(c => `<li><code>${esc(c.kind)}</code> ${esc(c.title)}</li>`).join('');
+    const cancelBtn = DECIDE_URL ? `<button type="button" class="opref dm-close" data-d="${esc(did)}" data-st="cancelled">取消并归档此需求</button>` : '';
+    todoHtml = `<div class="rule"><div class="rk">⏹ 已停摆 · 当前没有 AI 会话在推进（队列还剩 ${execCards.length} 项执行者待办）</div>`
+      + `<div class="dim">现在没有要你做的事，但也没有 AI 在跑，所以进度不会自己往前走。当前卡在：</div>`
+      + `<ul class="pre">${topItems}${execCards.length > 4 ? `<li class="dim">…… 另有 ${execCards.length - 4} 项</li>` : ''}</ul>`
+      + `<div class="dim">想接着跑：在对应工作目录的 AI 会话里说「继续验收」（无需记需求号，acceptkit 会按 worktree 自动定位）${cancelBtn ? ` · ${cancelBtn}` : ''}<span class="dm-msg"></span></div>`
+      + `</div>`;
+  } else {
+    todoHtml = `<div class="ask"><div class="ask-h"><b>现在没有要你做的事</b></div></div>`
+      + (draft && aiLive ? `<div class="dim">执行者还在补评审单，补好会出现在上面让你批。</div>` : '');
+  }
   const decided = (plan?.findings || []).filter(f => f.decided_by);
   const record = plan?.approved_at ? `<details class="rule apr"><summary><span class="rk">批准记录</span> 评审单 v${esc(String(plan.revision))}：<b>${esc(plan.approved_by || '')}</b> ${esc(shortTime(plan.approved_at))} 批准，记下的原话「${esc(plan.approved_quote || '')}」${decided.length ? ` <span class="dim">· 定了 ${decided.length} 件事，点开看</span>` : ''}</summary>`
     + decided.map(f => `<div>${esc(f.id)} ${esc(askOf(f))} → 定了「${esc(clipStr(f.decision || '', 120))}」（${esc(f.decided_by)}）</div>`).join('')
     + `<div class="dim">这不是你说的批准、或者定的不是你选的，跟执行者说撤回。</div></details>` : '';
-  const runsOf = c => runs.filter(r => r.res?.case === c && (r.res.demand?.id || r.res.demand) === did).sort((a, b) => (a.res.run_seq || 0) - (b.res.run_seq || 0));
-  const sf = (plan?.surfaces || []).map(x => { const cs = [...(x.reuse || []), ...(x.new || [])];
-    return `<div class="sfc"><div class="sfc-h">${esc(x.id)} ${esc(x.change || '')}</div>${cs.map(c => ALL_CASES[c] ? caseTreeNode(ALL_CASES[c], runsOf(c), {}) : `<div class="dim">${esc(c)}（用例文件不在）</div>`).join('')}</div>`; }).join('');
-  const hist = dr ? `<details class="apd"><summary>逐轮记录（${dr.rf.rounds.length} 轮）</summary>${dr.rf.rounds.map(rd => `<div><a class="caselink" href="#run=${esc(`round:${did}:${rd.id}`)}">第 ${rd.seq} 轮</a> ${Date.parse(rd.opened_at) > 0 ? esc(shortTime(rd.opened_at)) : ''}</div>`).join('')}</details>` : '';
+  const hist = dr ? `<details class="sec"><summary><h3>执行记录（${dr.rf.rounds.length} 轮）</h3> <span class="dim">每一轮跑了什么、结论从哪来</span></summary><div class="rswitch"><div class="rtabs">${roundTabs(dr)}</div><div class="rbody"></div></div></details>` : '';
+  const scopeEdits = (plan?.notices || []).filter(n => n.rules?.length && n.tier === 'scope').length;
+  const auditSub = scopeEdits ? `谁批的、AI 实跑后自动改了 ${scopeEdits} 处验证范围（建议抽看）` : '谁批的、批准后自动改了什么';
   return `<section class="panel" data-k="${esc(did)}" hidden>
-  <div class="phead"><h1>${esc(title)}</h1><button class="copylink" data-k="${esc(did)}">🔗 复制链接</button></div>
-  <div class="meta"><code>${esc(did)}</code>${plan ? ` · 评审单 v${esc(String(plan.revision))} · ${(plan.surfaces || []).length} 个改动面 / ${planCaseSet(plan).size} 条用例` : ' · 没有评审单'}${dr ? ` · 测了 ${dr.rf.rounds.length} 轮` : ' · 还没跑'}</div>
-  ${todoHtml}${record}${autoEditsHtml(plan, did)}<h3>用例与执行</h3>${(plan?.surfaces || []).length ? renderExecBoard(did, plan, runsOf) : '<div class="dim">评审单里还没有用例</div>'}${hist}</section>`;
+  <div class="phead"><h1>${esc(title)}</h1><button class="copylink" data-k="${esc(did)}">复制链接</button></div>
+  <div class="meta"><code>${esc(did)}</code>${plan ? `<span>评审单 v${esc(String(plan.revision))}</span><span>${(plan.surfaces || []).length} 个改动面</span><span>${planCaseSet(plan).size} 条用例</span>` : '<span>没有评审单</span>'}<span>${dr ? `测了 ${dr.rf.rounds.length} 轮` : '还没跑'}</span>${!active ? `<span>${esc(DEMAND_STATUS_LABEL[dst] || dst)}</span>` : ''}</div>
+  ${active ? harnessStrip(did, plan, dr) : ''}${todoHtml}<details class="lazyfrag auto sec" data-fk="board:${esc(did)}"><summary><h3>用例</h3> <span class="dim">按改动面，各用例最新一次运行的结果</span></summary>${WORKER ? '<div class="fragbody"></div>' : `<div class="fragbody">${demandBoard(did)}</div>`}</details>${renderBoundarySec(did, plan)}${hist}${record || autoEditsHtml(plan, did) ? `<details class="sec rec" id="audit-${esc(did)}"><summary><h3>批准与改动记录</h3> <span class="dim">${esc(auditSub)}</span></summary>${record}${autoEditsHtml(plan, did)}</details>` : ''}</section>`;
 }
 for (const { did } of DEMAND_NAV) PANELS.set(did, () => renderDemandPage(did));
+PANELS.set('demands', renderDemandList);
+// 页面里按需取的片段（不是独立面板，没有地址）：需求列表每行的「等你 N 件」、需求页里按改动面看用例的大表
+const FRAGS = new Map();
+for (const { did } of DEMAND_NAV) { FRAGS.set(`todo:${did}`, () => todoChip(did)); FRAGS.set(`board:${did}`, () => demandBoard(did)); }
+for (const p of planOnly) { FRAGS.set(`todo:${p.demand}`, () => todoChip(p.demand)); FRAGS.set(`board:${p.demand}`, () => demandBoard(p.demand)); }
 if (TUNE_LAST) PANELS.set('tune', () => { let md = ''; try { md = readFileSync(TUNE_LAST.md, 'utf8'); } catch {}
   return `<section class="panel" data-k="tune" hidden><div class="phead"><h1>🔧 优化包 ${esc(TUNE_LAST.id)}</h1></div>
   <div class="meta">${TUNE_LAST.done ? `已处理（${esc(TUNE_LAST.done.done_at.slice(0, 10))}）：${esc(TUNE_LAST.done.note)}` : '还没处理：定期会话照包里每节的「要判断」处理，做完 acceptkit tune done ' + esc(TUNE_LAST.id) + ' --note "…"'}</div>
   <div class="rule" style="white-space:pre-wrap">${esc(md)}</div></section>`; });
 for (const p of planOnly) if (!PANELS.has(p.demand)) PANELS.set(p.demand, () => renderDemandPage(p.demand));
 if (pendingFindings.length) PANELS.set('decide', () => `<section class="panel" data-k="decide" hidden>
-  <div class="phead"><h1>🔻 等你定（${readyFindings.length} 条）</h1><button class="copylink" data-k="decide">🔗 复制链接</button></div>
+  <div class="phead"><h1>等你定（${readyFindings.length} 条）</h1><button class="copylink" data-k="decide">复制链接</button></div>
   ${renderDecide()}</section>`);
 for (const ex of execs) PANELS.set(ex.session, () => renderExecPanel(ex, false));
 for (const c of cases) PANELS.set(`case:${c.case}`, () => renderCaseDetail(c));
 PANELS.set('allcases', () => `<section class="panel" data-k="allcases" hidden>
-  <div class="phead"><h1>用例集合</h1><button class="copylink" data-k="allcases">🔗 复制链接</button></div>
+  <div class="phead"><h1>用例集合</h1><button class="copylink" data-k="allcases">复制链接</button></div>
   ${renderCaseLibrary()}</section>`);
 PANELS.set('ops', () => `<section class="panel" data-k="ops" hidden>
-  <div class="phead"><h1>操作集</h1><button class="copylink" data-k="ops">🔗 复制链接</button></div>
+  <div class="phead"><h1>操作集</h1><button class="copylink" data-k="ops">复制链接</button></div>
   ${renderOps()}</section>`);
 for (const lib of libs) PANELS.set(lib.key, () => `<section class="panel" data-k="${lib.key}" hidden>
-  <div class="phead"><h1>${esc(lib.title)}</h1><button class="copylink" data-k="${lib.key}">🔗 复制链接</button></div>
+  <div class="phead"><h1>${esc(lib.title)}</h1><button class="copylink" data-k="${lib.key}">复制链接</button></div>
   ${lib.intro ? `<div class="meta">${esc(lib.intro)}</div>` : ''}${lib.html}</section>`);
 const WORKER = process.argv.includes('--worker');
 // 裁定页、操作集首屏就要用（裁定表单、操作引用跳转在页面加载时绑定），常驻进程也随首屏给
 const EAGER = new Set(['decide', 'ops']);
 const panels = [...PANELS].map(([k, render]) => WORKER && !EAGER.has(k) ? `<section class="panel" data-k="${esc(k)}" hidden data-lazy></section>` : render()).join('');
 
-const wildBanner = wildRuns.length
-  ? `<div class="wild">⚠️ 野生 run（没走 acceptkit、无 result.json）${wildRuns.length} 个：${wildRuns.map(r => `<code>${esc(r.id)}</code>`).join(' ')} —— 用 <code>acceptkit probe</code> 扶正</div>` : '';
+// 野生 run 是执行者那边的事：只在生成日志里报，不上 owner 的页面
 if (wildRuns.length) console.error(`⚠️  野生 run ${wildRuns.length} 个：${wildRuns.map(r => r.id).join(', ')}`);
 
+// 设计层（design-layer）：一套颜色 / 字号 / 圆角 / 按钮规格，压在旧样式上面；新样式只往这里加
+const DESIGN = "/* ── 设计层：一套规格压在上面（颜色 90% 中性、只一种强调色；状态色只用在小圆点和数字上；一种圆角、一种按钮、一条细线）── */\n:root{--bg:#f4f5f3;--panel:#fff;--ink:#1b1d20;--fg:#1b1d20;--muted:#5d6168;--faint:#868a91;--line:#e2e3df;--line2:#eeefeb;\n --act:#2a58c4;--act-ink:#fff;--act-bg:#e9effb;\n --pass:#1f7a4c;--pass-bg:#e5f1ea;--fail:#c2372f;--fail-bg:#fbeceb;--mixed:#9a6408;--mixed-bg:#f6eedd;--wip:#9a9ea5;--wip-bg:#eeefeb;\n --r-sm:6px;--r-md:10px;--sans:-apple-system,BlinkMacSystemFont,\"PingFang SC\",\"Hiragino Sans GB\",\"Segoe UI\",system-ui,sans-serif}\n@media(prefers-color-scheme:dark){:root:not([data-theme=\"light\"]){color-scheme:dark;--bg:#121417;--panel:#1a1d21;--ink:#e7e8ea;--fg:#e7e8ea;--muted:#a3a7ae;--faint:#757980;--line:#2c3036;--line2:#22252a;\n --act:#86a7f3;--act-ink:#0f1830;--act-bg:#1d2740;--pass:#5cc58d;--pass-bg:#15291e;--fail:#f08178;--fail-bg:#2d1817;--mixed:#e0aa55;--mixed-bg:#2b2316;--wip:#757980;--wip-bg:#22252a}}\n:root[data-theme=\"dark\"]{color-scheme:dark;--bg:#121417;--panel:#1a1d21;--ink:#e7e8ea;--fg:#e7e8ea;--muted:#a3a7ae;--faint:#757980;--line:#2c3036;--line2:#22252a;\n --act:#86a7f3;--act-ink:#0f1830;--act-bg:#1d2740;--pass:#5cc58d;--pass-bg:#15291e;--fail:#f08178;--fail-bg:#2d1817;--mixed:#e0aa55;--mixed-bg:#2b2316;--wip:#757980;--wip-bg:#22252a}\nbody{background:var(--bg);color:var(--ink);font:14px/1.6 var(--sans);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}\na{color:var(--act)}\n:focus-visible{outline:2px solid var(--act);outline-offset:2px}\n.dim,.chead code{font-family:inherit;color:var(--faint);font-size:12.5px}\ncode,.mono{font-family:var(--mono);font-size:.88em}\n/* 顶栏：白底一条细线，不用黑条 */\n.top{background:var(--panel);color:var(--ink);border-bottom:1px solid var(--line);padding:0 24px;min-height:52px;align-items:center;gap:16px}\n.top h2{font-size:14px;font-weight:600}.top h2 a.home{color:var(--ink)}\n#crumb,#crumb a{color:var(--muted)}#crumb a:hover{color:var(--ink)}#crumb i{color:var(--line)}#crumb span{color:var(--ink);font-weight:500}\n.kbtn{border:1px solid var(--line);background:var(--bg);color:var(--muted);border-radius:var(--r-sm);padding:5px 8px 5px 12px;font-size:13px}\n.kbtn:hover{background:var(--line2);color:var(--ink)}.kbtn kbd{border:1px solid var(--line);color:var(--faint);background:var(--panel)}\n.side{background:var(--panel)}.side .nav.on{box-shadow:inset 0 -2px 0 var(--act)}\n.cnt.bad{background:var(--fail-bg);color:var(--fail)}\n/* 页面骨架 */\n.main{max-width:1180px;padding:32px 32px 80px}\nh1{font-size:24px;font-weight:600;line-height:1.3;letter-spacing:-.01em;margin:0}\n.phead{align-items:flex-start;gap:16px}\n.meta{display:flex;flex-wrap:wrap;gap:4px 18px;font-size:13px;color:var(--muted);margin:8px 0 28px}\n.meta code{color:var(--faint)}\n.copylink{font-size:13px;padding:6px 12px;border-radius:var(--r-sm);border:1px solid var(--line);background:var(--panel);color:var(--muted)}\n.copylink:hover{color:var(--ink);border-color:var(--faint)}\n/* 唯一有分量的一块：等你处理 */\n.ask{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-md);padding:20px 24px 8px;margin:0 0 36px}\n.ask-h b{font-size:16px;font-weight:600}.ask-h>.dim{margin-left:12px}.aw-group>details{margin:6px 0 10px}.eb-why{margin:-8px 0 20px;font-size:13px;color:var(--muted);line-height:1.8}.eb-why b{color:var(--ink);font-weight:600}\n.ask>ol{list-style:none;margin:10px 0 0;padding:0}\n.ask>ol>li{padding:14px 0;border-top:1px solid var(--line2);font-size:14.5px;line-height:1.65}\n.ask>ol>li:first-child{border-top:0;padding-top:2px}\n.ask .tk{display:inline-block;font-size:12.5px;color:var(--muted);margin-right:8px}\n.ny-go,.ask .caselink{display:inline-block;margin-left:10px;font-size:13px;color:var(--act);text-decoration:none;white-space:nowrap}\n.ny-go:hover,.ask .caselink:hover{text-decoration:underline}\n/* 批准块 */\n.apbox{font-size:13.5px;margin:8px 0 4px}.apwhy{color:var(--ink);margin:6px 0 8px}.apwhy .dim{margin-right:6px}\ndetails.apd>summary{cursor:pointer;color:var(--act);font-size:13px}\n.apcase{border:1px solid var(--line);border-radius:var(--r-sm);padding:12px 14px;margin:8px 0;background:var(--bg)}\n.apcase b{font-size:14px}.apcase>div{margin-top:4px}.apcase ul,.apas{margin:4px 0 4px 18px;padding:0}\nform.ap{margin-top:12px}form.ap>.dim{display:block;font-size:13px;color:var(--muted)}\nform.ap textarea{display:block;width:100%;max-width:640px;margin:10px 0;border:1px solid var(--line);border-radius:var(--r-sm);padding:8px 10px;font:inherit;font-size:14px;background:var(--panel);color:var(--ink);resize:vertical}\nform.ap textarea:focus{outline:2px solid var(--act);outline-offset:0;border-color:transparent}\nform.ap button{height:36px;padding:0 16px;border-radius:var(--r-sm);border:1px solid var(--act);background:var(--act);color:var(--act-ink);font:inherit;font-size:14px;font-weight:500;cursor:pointer}\nform.ap button:hover{filter:brightness(1.08)}\nform.ap button.ghost{background:var(--panel);color:var(--ink);border-color:var(--line)}form.ap button.ghost:hover{border-color:var(--faint);filter:none}\n/* 分节：标题 16，节间 36 */\ndetails.sec{margin:36px 0 8px}details.sec>summary{gap:12px}details.sec>summary h3{font-size:16px;font-weight:600}\ndetails.sec>summary:before{color:var(--faint);font-size:12px}\ndetails.sec.rec{opacity:1}details.sec.rec>summary h3{font-size:14px;color:var(--muted);font-weight:500}\n.rule{border-left:1px solid var(--line);background:var(--panel)}\n/* 进度：一个数、一条分段条、一行图例；状态色只在点和条上 */\n.eb-head{display:grid;grid-template-columns:minmax(280px,460px) 1fr;gap:12px 56px;align-items:end;margin:16px 0 24px}\n@media(max-width:760px){.eb-head{grid-template-columns:1fr}}\n.eb-num{display:flex;align-items:baseline;gap:8px}.eb-num b{font-size:28px;font-weight:600;line-height:1}.eb-num span{color:var(--muted);font-size:13.5px}\n.eb-meter{display:flex;height:6px;border-radius:3px;overflow:hidden;background:var(--line2);margin:12px 0 10px}\n.eb-meter i{display:block;height:100%}\n.st-pass .d,.eb-meter .st-pass,.d.st-pass{background:var(--pass)}.d.st-fail,.eb-meter .st-fail{background:var(--fail)}\n.d.st-blocked,.eb-meter .st-blocked,.eb-meter .st-gap{background:var(--mixed)}.d.st-skip,.d.st-na,.eb-meter .st-skip,.eb-meter .st-na{background:var(--faint)}.d.st-todo{background:var(--line)}\n.d{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:1px}\n.eb-leg{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:4px 18px;font-size:13px;color:var(--muted)}.eb-leg b{color:var(--ink);font-weight:600;margin-left:4px}\n.eb-trig{font-size:13px;color:var(--muted);line-height:1.8}.eb-trig b{color:var(--ink);font-weight:600}.eb-trig .warn{color:var(--fail)}\n/* 视图切换：分段控件；搜索和筛选同高 */\n.eb-bar{gap:12px;margin:8px 0 16px}\n.eb-seg{display:inline-flex;padding:2px;background:var(--line2);border-radius:8px}\n.eb-v,.eb-v.on{border:0;background:none;padding:5px 14px;border-radius:6px;color:var(--muted);font:inherit;font-size:13px;cursor:pointer}\n.eb-v.on{background:var(--panel);color:var(--ink);font-weight:500;box-shadow:0 0 0 1px var(--line)}\n.eb-q,.eb-f{height:32px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--panel);color:var(--ink);font:inherit;font-size:13px;padding:0 10px}\n/* 触发方式标签：中性底，只有「注入 / 说不清」用文字色提醒 */\n.tr,.tr-real,.tr-mock,.tr-inj,.tr-unk{background:var(--line2);color:var(--muted);border-radius:4px;font-size:12px;padding:1px 7px}\n.tr-inj,.tr-unk{color:var(--fail)}\n.eb-st.st-fail{color:var(--fail)}.eb-st.st-pass{color:var(--pass)}\ndetails.eb-case,details.ctree{border-color:var(--line);border-radius:var(--r-sm)}\n.sfc{border-left:1px solid var(--line)}\n.d.st-gap{background:var(--mixed)}.d.st-todo{background:none;box-shadow:inset 0 0 0 1.5px var(--faint)}\n.apwhy,.apcase>div,form.ap>div.dim{max-width:780px}\nform.ap>div.dim{display:block}form.ap>.dim:not(div){display:inline;margin-left:10px;font-size:13px}form.ap>span.dim{display:inline}\n.ask .tk{min-width:56px}\ndetails.eb-case>summary,details.ctree>summary{list-style:none;padding:10px 14px}\ndetails.eb-case>summary::-webkit-details-marker{display:none}\ndetails.eb-case>summary:before{content:'';display:inline-block;width:6px;height:6px;border-right:1.5px solid var(--faint);border-bottom:1.5px solid var(--faint);transform:rotate(-45deg);margin:0 12px 2px 2px;transition:transform .15s}\ndetails.eb-case[open]>summary:before{transform:rotate(45deg)}\ndetails.eb-case{margin:6px 0}\n.caselink{color:var(--faint);text-decoration:none}.caselink:hover{color:var(--act)}\n.sfc-h{font-size:13.5px;font-weight:600;margin:4px 0 8px}\n/* 提交结果：成功一行灰字；没写进去要醒目，整句给出来（以前一行小灰字，owner 以为「点了没用」） */\n.msg.err,.dmsg.err,.ap-msg.err,[class*=msg].err{display:block;margin-top:10px;padding:10px 12px;border-radius:var(--r-sm);background:var(--fail-bg);color:var(--fail);font-size:13.5px;line-height:1.6;max-width:780px;font-family:inherit}\n.ap-msg.okmsg{display:block;margin-top:10px;color:var(--pass);font-size:13.5px}\ndetails.eb-case>summary b{font-weight:500}.ask+.dim{display:block;margin:-24px 0 32px;font-size:13px;color:var(--muted)}\n/* 结果计数：中性底，只用文字色区分；通过 / 没过 / 验不了 三种有色，其余灰 */\n.tb,.tb.pass,.tb.fail,.tb.blk,.tb.todo,.tb.skip,.tb.na,.tb.shot{background:var(--line2);color:var(--muted);border-radius:4px;font-size:12px;padding:1px 7px}\n.tb.pass{color:var(--pass)}.tb.fail{color:var(--fail)}.tb.blk{color:var(--mixed)}\n/* 数据有更新：放在顶栏搜索按钮左侧，不盖住 ⌘K */\n.fresh{position:static;flex:none;margin-left:auto;background:var(--bg);border:1px solid var(--line);color:var(--muted);border-radius:var(--r-sm);padding:4px 10px;font-size:12.5px;white-space:nowrap}.fresh a{color:var(--act);margin-left:6px}.fresh:not([hidden])+.kbtn{margin-left:8px}\n/* 顶栏设备情况是执行者那边的事：灰字，不报红 */\n.top .t-bad{color:var(--muted)}.top .devs summary{color:var(--faint)}\n/* 裁定卡：细线卡片，不要左侧粗色条和每行红点；「定了」是唯一实心按钮 */\ndetails.dz,details.ctree.sfnode.dz{border:1px solid var(--line);border-left:1px solid var(--line);background:var(--panel);border-radius:var(--r-md);margin:8px 0}\ndetails.dz .dot{display:none}details.dz>summary{padding:14px 16px;gap:10px}\n.dz .ct-t b{font-size:14.5px;font-weight:500}.dz .ct-id{color:var(--faint);font-size:12px}\n.kd{border:0;background:var(--line2);color:var(--muted);border-radius:4px;font-size:12px;padding:1px 7px}.kd-product_bug{color:var(--fail)}\n.dz-opt{border-color:var(--line);border-radius:var(--r-sm);padding:8px 10px}.dz-opt:has(input:checked){border-color:var(--act);background:var(--act-bg)}\n.dz-ok{height:36px;padding:0 16px;border-radius:var(--r-sm);border:1px solid var(--act);background:var(--act);color:var(--act-ink);font-weight:500}\n.dz-back{height:36px;padding:0 16px;border-radius:var(--r-sm)}\n.panel>h3,[data-k=decide] h3{font-size:15px;font-weight:600;margin:28px 0 8px}\n/* 需求列表：每行细线卡片 */\n.dlist>*,.drow{border-radius:var(--r-md)}\n#devboard .t-bad,#devboard .devs summary .t-bad{color:var(--muted)}.dz .kd{font-weight:400}\n/* Harness 1 行摘要条 + 改动面边界 + 需求页行内拍板卡 */\n.hstrip{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:-14px 0 22px}\n.hs-tag code{font-size:11.5px;color:inherit;opacity:.85;user-select:all}.hs-tag{display:inline-flex;align-items:center;gap:4px;font-size:12.5px;padding:3px 10px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--muted);text-decoration:none}\n.hs-live{color:var(--act);border-color:color-mix(in srgb,var(--act) 40%,var(--line));background:var(--act-bg)}\n.hs-ok{color:var(--pass);border-color:color-mix(in srgb,var(--pass) 40%,var(--line));background:var(--pass-bg)}\n.hs-warn{color:var(--mixed);border-color:color-mix(in srgb,var(--mixed) 45%,var(--line));background:var(--mixed-bg)}\n.hs-bad{color:var(--fail);border-color:color-mix(in srgb,var(--fail) 45%,var(--line));background:var(--fail-bg)}\n.hs-jump:hover{filter:brightness(1.08);text-decoration:none}\n.sfc-bound{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12px;margin:-2px 0 8px;line-height:1.55}\n.sfc-bound b{font-weight:600;margin-right:4px}.sfc-unc{color:var(--mixed)}\n.mm-act{margin-top:4px;line-height:1.5;word-break:break-word}\ndetails.dz.dz-inline,details.ctree.sfnode.dz.dz-inline{border:0;border-left:0;background:transparent;margin:0;border-radius:0}\ndetails.dz.dz-inline>summary{padding:0;align-items:center;gap:8px;list-style:none}\ndetails.dz.dz-inline>summary b{font-weight:500;font-size:14.5px;flex:0 1 auto}\ndetails.dz.dz-inline>summary .dz-act{margin-left:auto;font-size:12.5px;color:var(--act);white-space:nowrap}\ndetails.dz.dz-inline[open]>summary .dz-act{color:var(--muted)}\ndetails.dz.dz-inline>.ctree-b{margin-top:10px;padding:12px 14px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--bg)}\n.ak-opts{display:flex;flex-direction:column;gap:6px;width:100%;margin-bottom:6px}\n.ak-opts .ako{display:flex;gap:8px;align-items:flex-start;padding:7px 10px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--panel)}\n.ak-opts .ako:has(input:checked){border-color:var(--act);background:var(--act-bg)}\n.ak-foot{display:flex;gap:8px;align-items:center;flex-wrap:wrap;width:100%}\n.ak-foot button{height:34px;padding:0 14px;border-radius:var(--r-sm);border:1px solid var(--act);background:var(--act);color:var(--act-ink);font-weight:500}\n";
 const STYLE = `
 .plat{display:inline-block;font-size:11px;padding:1px 6px;border-radius:9px;margin-right:3px;border:1px solid var(--line2)}.plat.ok{color:var(--pass);border-color:var(--pass)}.plat.bad{color:var(--fail);border-color:var(--fail)}.plat.na{color:var(--muted)}
 .gcell.k-process img,.gcell.k-unverified img{opacity:.75}
 .ctree.stub{padding:4px 8px;font-size:13px}
+.rbody .you{display:none}
+details.sec{margin:18px 0 6px}details.sec>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:10px}details.sec>summary::-webkit-details-marker{display:none}
+details.sec>summary h3{margin:0;display:inline}details.sec>summary:before{content:'▸';color:var(--muted)}details.sec[open]>summary:before{content:'▾'}
+details.sec.rec{margin-top:28px;opacity:.85}
+.ln2-row{display:grid;grid-template-columns:minmax(180px,1.6fr) minmax(160px,1fr) minmax(160px,1.4fr);align-items:center;gap:12px;padding:9px 12px;cursor:pointer;list-style:none}.ln2-row::-webkit-details-marker{display:none}
+.ln2-w{display:flex;flex-wrap:wrap;gap:6px}.ln-w{font-size:12px;padding:0 7px;border-radius:9px;background:var(--line2);color:var(--muted)}.ln-w-review{background:var(--mixed-bg);color:var(--mixed)}.ln-w-cant{background:var(--fail-bg);color:var(--fail)}.ln2-body{padding:0 12px 10px}.ln2-grp{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0}.ln2-k{font-size:12px;color:var(--muted);min-width:64px}
+@media (max-width:760px){.ln2-row{grid-template-columns:1fr;gap:4px}}
+.rtabs{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 10px}.rtab{display:inline-flex;gap:5px;align-items:center;padding:4px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:inherit;cursor:pointer;font-size:13px}.rtab.on{border-color:var(--pass);background:var(--line2);font-weight:600}.rtab small{color:var(--muted)}.rbody{border-top:1px solid var(--line);padding-top:8px}.rbody .phead .copylink{display:none}.dl{display:flex;flex-direction:column;gap:4px}.dl-row{display:flex;gap:8px;padding:8px 10px;border-radius:8px;text-decoration:none;color:inherit;border:1px solid var(--line2)}.dl-row:hover{background:var(--line2)}.dl-row .nt{display:flex;flex-direction:column;gap:2px}details.lazyfrag{margin-top:14px}details.lazyfrag>summary{cursor:pointer}
 .nav-d{margin-top:6px}.dg-tw{flex:none;width:14px;color:var(--muted);cursor:pointer;text-align:center}.dg-tw:before{content:'▸'}details.dgrp[open]>summary .dg-tw:before{content:'▾'}.dg-tw:hover{color:inherit}.idle{margin:8px 0;padding:8px 10px;border-left:3px solid #d08700;background:var(--line2);border-radius:6px;font-size:13px;line-height:1.6}
 .backbtn{margin-right:12px;padding:3px 10px;border-radius:7px;border:1px solid rgba(255,255,255,.35);background:transparent;color:inherit;cursor:pointer;font-size:13px}.backbtn:hover{background:rgba(255,255,255,.12)}
 .bs.self{background:#e7f0ff;color:#0a5fbf;padding:1px 6px;border-radius:9px;font-size:11px}.bs.wait{padding:1px 6px;border-radius:9px;font-size:11px}
@@ -1890,7 +2404,7 @@ ul.pre{margin:4px 0 10px;padding-left:20px;font-size:13px;line-height:1.7}
 .opkv{font-size:12px;font-family:ui-monospace,Menlo,monospace;opacity:.9;margin:1px 0}
 .opusers{font-size:12px;opacity:.8;margin-top:8px;border-top:1px dashed var(--line);padding-top:6px}
 .grp{margin:16px 0 20px}
-.sfc{border-left:3px solid var(--bd,#e3e5e8);padding:6px 0 6px 10px;margin:8px 0}.sfc-h{font-size:13px;font-weight:600;margin-bottom:4px}.sfc-r,.sfc-l,.sfc-u,.sfc-d{font-size:12px;line-height:1.6;margin:2px 0}.sfc-r b,.sfc-l b,.sfc-u b,.sfc-d b{display:inline-block;min-width:76px;color:var(--muted);font-weight:600}.sfc-r{color:#b4232a}.sfc-u{color:#9a6700}.sfc-d{color:#0a5fbf}:root:not([data-theme=light]) .sfc-r{color:#ff9a9a}:root:not([data-theme=light]) .sfc-u{color:#e3b341}.sev{font-size:11px;padding:1px 6px;border-radius:3px;background:var(--bg2,#eef);color:var(--muted)}.sev.must{background:#b4232a;color:#fff}.tbl{width:100%;border-collapse:collapse;margin:8px 0;font-size:12px}.tbl th{text-align:left;background:var(--bg2,#f6f7f9);color:var(--muted);font-weight:600;padding:5px 8px;border:1px solid var(--bd,#e3e5e8)}.tbl td{padding:5px 8px;border:1px solid var(--bd,#e3e5e8);vertical-align:top}.tbl code{font-size:11px}details.grp>summary{cursor:pointer;list-style:none}details.grp>summary::-webkit-details-marker{display:none}details.grp>summary:before{content:'▸ ';color:var(--muted)}details.grp[open]>summary:before{content:'▾ '}.ghead{font-size:13px;font-weight:700;color:var(--muted);letter-spacing:.02em;margin:0 0 8px;padding-bottom:5px;border-bottom:1px solid var(--line)}
+.sfc{border-left:3px solid var(--bd,#e3e5e8);padding:6px 0 6px 10px;margin:8px 0}.sfc-h{font-size:13px;font-weight:600;margin-bottom:4px}.sfc-r,.sfc-l,.sfc-u,.sfc-d{font-size:12px;line-height:1.6;margin:2px 0}.sfc-r b,.sfc-l b,.sfc-u b,.sfc-d b{display:inline-block;min-width:76px;color:var(--muted);font-weight:600}.sfc-r{color:#b4232a}.sfc-u{color:#9a6700}.sfc-d{color:#0a5fbf}:root:not([data-theme=light]) .sfc-r{color:#ff9a9a}:root:not([data-theme=light]) .sfc-u{color:#e3b341}.sev{font-size:11px;padding:1px 6px;border-radius:3px;background:var(--bg2,#eef);color:var(--muted)}.sev.must{background:#b4232a;color:#fff}.tbl{width:100%;border-collapse:collapse;margin:8px 0;font-size:12px}.tbl th{text-align:left;background:var(--line2);color:var(--muted);font-weight:600;padding:6px 8px;border:1px solid var(--line)}.tbl td{padding:6px 8px;border:1px solid var(--line);vertical-align:top}.tbl code{font-size:11px}details.grp>summary{cursor:pointer;list-style:none}details.grp>summary::-webkit-details-marker{display:none}details.grp>summary:before{content:'▸ ';color:var(--muted)}details.grp[open]>summary:before{content:'▾ '}.ghead{font-size:13px;font-weight:700;color:var(--muted);letter-spacing:.02em;margin:0 0 8px;padding-bottom:5px;border-bottom:1px solid var(--line)}
 .ghead .dim{font-weight:400}
 .pill{display:inline-block;font-size:10.5px;font-weight:620;padding:1px 8px;border-radius:999px;white-space:nowrap;margin-right:3px}
 .pill.pass{color:var(--pass);background:var(--pass-bg)}.pill.fail{color:var(--fail);background:var(--fail-bg)}
@@ -1922,10 +2436,27 @@ table.cases small.mono{font-family:var(--mono);color:var(--faint)}
 :root[data-theme="dark"]{--bg:#0d1017;--panel:#151a23;--ink:#e7eaf1;--muted:#9aa3b6;--faint:#6b7488;--line:#242b38;--line2:#1c222d;
  --pass:#3ad29f;--pass-bg:#0f2a22;--fail:#f2708c;--fail-bg:#2c1620;--mixed:#e0a755;--mixed-bg:#2c2416;--wip:#6b7488;--wip-bg:#1c222d}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 var(--sans)}
-.top{display:flex;align-items:baseline;gap:12px;padding:12px 18px;background:#111;color:#fff}
+.top{display:flex;align-items:baseline;gap:12px;padding:10px 18px;background:#111;color:#fff}
 .top h2{margin:0;font-size:15px}.top small{color:#9aa}
-.wrap{display:flex;min-height:calc(100vh - 46px)}
-.side{width:290px;flex:0 0 290px;border-right:1px solid var(--line);background:var(--panel);padding:8px;overflow:auto}
+.wrap{display:block}
+.side{position:sticky;top:0;z-index:25;display:flex;align-items:stretch;gap:2px;border-bottom:1px solid var(--line);background:var(--panel);padding:0 16px;overflow-x:auto;overflow-y:hidden;white-space:nowrap;scrollbar-width:none}
+.side::-webkit-scrollbar{display:none}
+.side .nav{width:auto;flex:none;align-items:center;gap:6px;padding:11px 12px 10px;border-radius:0;font-size:13.5px;color:var(--muted)}
+.side .nav b{font-weight:500;font-size:13.5px}.side .nav:hover{background:none;color:var(--ink);box-shadow:inset 0 -2px 0 var(--line)}
+.side .nav.on{background:none;color:var(--ink);box-shadow:inset 0 -2px 0 var(--ink)}.side .nav.on b{font-weight:650}
+.cnt{font-size:11.5px;padding:0 7px;border-radius:10px;background:var(--line2);color:var(--muted);line-height:18px;font-weight:500}
+.cnt.bad{background:var(--fail-bg);color:var(--fail)}.cnt.warn{background:var(--mixed-bg);color:var(--mixed)}
+.navgap{flex:1 0 16px}.side .navlbl{align-self:center;font-size:11.5px;color:var(--faint);margin-right:2px;white-space:nowrap}
+.navlbl~.nav{padding:11px 9px 10px}.navlbl~.nav b{font-size:12.5px;font-weight:400}.navlbl~.nav .cnt{font-size:11px}
+.kbtn{margin-left:auto;display:flex;align-items:center;gap:8px;padding:4px 8px 4px 12px;border-radius:7px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.06);color:#cfd3da;font:inherit;font-size:12.5px;cursor:pointer;align-self:center}
+.kbtn:hover{background:rgba(255,255,255,.14)}.kbtn kbd{font:11px var(--mono);padding:1px 5px;border-radius:4px;border:1px solid rgba(255,255,255,.3)}
+#pal{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.35);display:flex;justify-content:center;align-items:flex-start;padding:12vh 16px 0}#pal[hidden]{display:none}
+.pal-box{width:min(640px,100%);background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 20px 50px rgba(0,0,0,.3);overflow:hidden}
+.pal-box input{width:100%;border:0;border-bottom:1px solid var(--line);padding:14px 16px;font:inherit;font-size:15px;background:transparent;color:var(--ink);outline:none}
+.pal-box ul{list-style:none;margin:0;padding:6px;max-height:55vh;overflow:auto}
+.pal-box li{display:flex;justify-content:space-between;gap:12px;padding:8px 10px;border-radius:7px;cursor:pointer}.pal-box li b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pal-box li small{color:var(--faint);flex:none}.pal-box li.on,.pal-box li:hover{background:var(--line2)}.pal-box li.none{color:var(--muted);cursor:default}
+@media (max-width:760px){.kbtn{font-size:0;padding:6px 8px}.kbtn kbd{font-size:11px}.top small{display:none}.main{padding:14px 16px}}
 .nav{display:flex;gap:9px;align-items:flex-start;width:100%;text-align:left;border:0;background:0;padding:9px 10px;border-radius:8px;cursor:pointer;color:inherit;font:inherit}
 .nav:hover{background:var(--line2)}.nav.on{background:var(--line2);box-shadow:inset 2px 0 0 var(--pass)}
 .nt{display:flex;flex-direction:column;min-width:0}.nt b{font-size:13px}.nt small{color:var(--faint);font-size:11px}
@@ -1943,7 +2474,7 @@ details.ctree>summary .dot{margin-top:0}
 .ctree-d{font-size:11px}
 .ctree-b{padding:2px 10px 10px;border-top:1px solid var(--line)}
 .eb-head{display:flex;gap:28px;align-items:flex-start;flex-wrap:wrap;margin:8px 0 12px}.eb-big b{display:block;font-size:30px;line-height:1.1}.eb-tal{display:grid;gap:3px;font-size:13px}.eb-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0 10px}.eb-v{border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:3px 12px;border-radius:5px;cursor:pointer}.eb-v.on{background:#0a5fbf;color:#fff;border-color:#0a5fbf}.eb-q{flex:1;min-width:160px;max-width:320px;padding:4px 8px;border:1px solid var(--line);border-radius:5px;background:var(--panel);color:var(--ink)}.eb-f{padding:4px;border:1px solid var(--line);border-radius:5px;background:var(--panel);color:var(--ink)}.eb-sf{margin:10px 0 14px}details.eb-case{border:1px solid var(--line);border-radius:6px;margin:6px 0;background:var(--panel)}details.eb-case>summary{cursor:pointer;padding:7px 10px}details.eb-case>.sv{padding:0 10px 8px}.eb-st{white-space:nowrap}.eb-st.st-fail{color:#b4232a}.eb-st.st-pass{color:#116329}.eb-op{max-width:220px;font-size:12px}.eb-table{overflow-x:auto}
-.mm{overflow-x:auto;padding:6px 0}.mm-g{display:flex;align-items:center;gap:0;margin:10px 0}.mm-brs{display:flex;flex-direction:column;gap:8px;padding-left:22px;border-left:2px solid var(--line);margin-left:22px;position:relative}.mm-br{display:flex;align-items:center;gap:22px;position:relative}.mm-br::before{content:'';position:absolute;left:-22px;top:50%;width:22px;border-top:2px solid var(--line)}.mm-exps{display:flex;flex-direction:column;gap:6px;position:relative}.mm-exps::before{content:'';position:absolute;left:-22px;top:50%;width:22px;border-top:2px solid var(--line)}.mm-box{border:1px solid var(--line);border-radius:6px;background:var(--panel);padding:6px 9px;font-size:12.5px;line-height:1.55;position:relative}.mm-pre{min-width:180px;max-width:260px;flex:none}.mm-step{width:340px;flex:none}.mm-exp{width:340px}.mm-k{font-size:10.5px;color:var(--faint);margin-bottom:2px}details.brief>summary{cursor:pointer;list-style:none}details.brief>summary::-webkit-details-marker{display:none}.brief-full{margin-top:4px;padding:6px;background:var(--line2);border-radius:4px;font-size:12px;max-height:260px;overflow:auto;word-break:break-word}.warnline{color:#9a6700;font-size:12px}details.mach{margin-top:3px}details.mach>summary{cursor:pointer;font-size:11px}.mm-how ol,details.frag ol{margin:3px 0 3px 18px;padding:0}.mm-how{margin-top:5px;padding-top:4px;border-top:1px dashed var(--line);font-size:12px;color:var(--muted)}.mm-how .mm-k{display:inline;margin-right:4px}.mm-l code{font-size:11px;color:var(--muted)}.mm-tag{position:absolute;right:6px;top:5px}.mm-exp.mm-bad{border-color:#e5534b;background:rgba(229,83,75,.06)}.mm-exp.mm-ok{border-color:#2da44e55}.mm-foot{margin-top:4px;font-size:11.5px}.mm-st{padding:0 6px;border-radius:3px}.mm-st.mm-ok{background:#dafbe1;color:#116329}.mm-st.mm-bad{background:#ffebe9;color:#b4232a}.mm-st.mm-warn{background:#fff8c5;color:#7d4e00}.mm-st.mm-dim{background:var(--line2);color:var(--muted)}:root:not([data-theme=light]) .mm-st.mm-ok{background:#12361f;color:#7ee2a8}:root:not([data-theme=light]) .mm-st.mm-bad{background:#4a1214;color:#ff9a9a}
+.mm{overflow-x:auto;padding:6px 0}.mm-g{display:flex;align-items:center;gap:0;margin:10px 0}.mm-brs{display:flex;flex-direction:column;gap:8px;padding-left:22px;border-left:2px solid var(--line);margin-left:22px;position:relative}.mm-br{display:flex;align-items:center;gap:22px;position:relative;border:1px dashed var(--line);border-radius:10px;padding:8px 10px;background:var(--line2)}.mm-br:nth-child(even){background:transparent}.mm-br::before{content:'';position:absolute;left:-22px;top:50%;width:22px;border-top:2px solid var(--line)}.mm-exps{display:flex;flex-direction:column;gap:6px;position:relative}.mm-exps::before{content:'';position:absolute;left:-22px;top:50%;width:22px;border-top:2px solid var(--line)}.mm-box{border:1px solid var(--line);border-radius:6px;background:var(--panel);padding:6px 9px;font-size:12.5px;line-height:1.55;position:relative}.mm-pre{min-width:180px;max-width:300px;flex:none}.mm-presteps{margin:3px 0 3px 18px;padding:0;font-size:12px;word-break:break-word}.mm-step{width:340px;flex:none}.mm-exp{width:340px}.mm-k{font-size:10.5px;color:var(--faint);margin-bottom:2px}details.brief>summary{cursor:pointer;list-style:none}details.brief>summary::-webkit-details-marker{display:none}.brief-full{margin-top:4px;padding:6px;background:var(--line2);border-radius:4px;font-size:12px;max-height:260px;overflow:auto;word-break:break-word}.warnline{color:#9a6700;font-size:12px}details.mach{margin-top:3px}details.mach>summary{cursor:pointer;font-size:11px}.mm-how ol,details.frag ol{margin:3px 0 3px 18px;padding:0}.mm-how{margin-top:5px;padding-top:4px;border-top:1px dashed var(--line);font-size:12px;color:var(--muted)}.mm-how .mm-k{display:inline;margin-right:4px}.mm-l code{font-size:11px;color:var(--muted)}.mm-tag{position:absolute;right:6px;top:5px}.mm-exp.mm-bad{border-color:#e5534b;background:rgba(229,83,75,.06)}.mm-exp.mm-ok{border-color:#2da44e55}.mm-foot{margin-top:4px;font-size:11.5px}.mm-st{padding:0 6px;border-radius:3px}.mm-st.mm-ok{background:var(--pass-bg);color:var(--pass)}.mm-st.mm-bad{background:var(--fail-bg);color:var(--fail)}.mm-st.mm-warn{background:var(--mixed-bg);color:var(--mixed)}.mm-st.mm-dim{background:var(--line2);color:var(--muted)}
 .sv-t td{vertical-align:top}.sv-step td{background:var(--line2)}.sv-id{white-space:nowrap}.sv-op{font-weight:600}.sv-par{margin-top:3px;font-size:12px;color:var(--muted)}.sv-exp td:nth-child(3){padding-left:14px}.sv-ev{min-width:90px}.sv-cfg{margin:6px 0}.tr{display:inline-block;font-size:11px;padding:1px 6px;border-radius:3px;white-space:nowrap}.tr-real{background:#dafbe1;color:#116329}.tr-mock{background:#ddf4ff;color:#0a5fbf}.tr-inj{background:#ffebe9;color:#b4232a}.tr-unk{background:#fff8c5;color:#7d4e00}:root:not([data-theme=light]) .tr-real{background:#12361f;color:#7ee2a8}:root:not([data-theme=light]) .tr-mock{background:#0c2d4a;color:#79b8ff}:root:not([data-theme=light]) .tr-inj{background:#4a1214;color:#ff9a9a}:root:not([data-theme=light]) .tr-unk{background:#3d2e00;color:#e3b341}details.cfg,details.frag{display:inline-block;vertical-align:top;margin-right:6px}details.cfg>summary,details.frag>summary{cursor:pointer;font-size:12px;color:#0a5fbf}.cfgt{margin:4px 0;max-width:640px}details.frag ol{margin:4px 0 4px 18px;font-size:12px}.frag1{font-size:12px;color:#0a5fbf}details.fulltree{margin-top:8px}
 details.ctree.gnode{border-style:dashed}
 details.ctree.sfnode{border-width:1px 1px 1px 3px;background:var(--bg2,#fafbfc)}
@@ -2017,7 +2548,7 @@ details.ln{border-top:1px solid var(--line)}details.ln>summary{list-style:none;c
 .ln-c{text-align:center;display:flex;flex-direction:column;align-items:center;line-height:1.2}.kz{color:var(--faint)}
 .kn{font-weight:600;font-variant-numeric:tabular-nums}.kn-review{color:var(--fail)}.kn-done{color:var(--pass)}.kn-ask{font-size:11px;color:var(--fail)}.kn-sub{font-size:11px;color:var(--muted)}.kn-cant{color:var(--warn,#b7791f)}.kc em.g{color:var(--muted)}
 .trust{font-size:13px;line-height:1.7;margin:8px 0;padding:8px 12px;border:1px solid var(--line);border-radius:8px}.t-ok{color:var(--pass);font-weight:600}.t-warn{color:var(--warn,#b7791f)}.t-bad{color:var(--fail)}
-.apwhy{margin:4px 0 6px}ol.bq{margin:4px 0 0 18px;padding:0}label.ako{display:block;margin:2px 0;cursor:pointer}ol.bq li{margin:6px 0}ol.bq li.answered{opacity:.6}.ask-done{color:var(--pass,green);margin-top:4px}details.consult{margin-top:4px;font-size:12px;max-width:520px}details.consult summary{cursor:pointer;color:var(--muted,#888)}details.consult ul{margin:4px 0 4px 16px;padding:0}form.ak{display:flex;gap:6px;align-items:flex-start;margin-top:4px;flex-wrap:wrap}form.ak textarea{flex:1;min-width:240px;max-width:640px;padding:4px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:inherit;font:inherit}form.ak button{font:inherit;padding:3px 12px;border-radius:6px;border:1px solid var(--fail);background:var(--fail);color:#fff;cursor:pointer}
+.apwhy{margin:4px 0 6px}ol.bq{margin:4px 0 0 18px;padding:0}label.ako{display:block;margin:2px 0;cursor:pointer}ol.bq li{margin:6px 0}ol.bq li.answered{opacity:.6}.ask-done{color:var(--pass,green);margin-top:4px}details.consult{margin-top:4px;font-size:12px;max-width:520px}details.consult summary{cursor:pointer;color:var(--muted,#888)}details.consult ul{margin:4px 0 4px 16px;padding:0}form.ak,form.aw{display:flex;gap:6px;align-items:flex-start;margin-top:4px;flex-wrap:wrap}form.ak textarea,form.aw textarea{flex:1;min-width:240px;max-width:640px;padding:4px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:inherit;font:inherit}form.ak button,form.aw button{font:inherit;padding:3px 12px;border-radius:6px;border:1px solid var(--fail);background:var(--fail);color:#fff;cursor:pointer}
 .ln-p{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}.ln-bar{flex:1;height:6px;border-radius:3px;background:var(--line);overflow:hidden}.ln-bar i{display:block;height:100%;background:var(--pass)}
 .ln-body{display:grid;grid-template-columns:minmax(200px,2fr) repeat(6,minmax(58px,.6fr)) minmax(100px,.9fr);gap:8px;padding:0 12px 10px}.ln-body>.ln-cards:nth-child(7){grid-column:7/9}.ln-full{font-size:12px;line-height:1.5}
 .ln-cards{display:flex;flex-direction:column;gap:4px}
@@ -2035,6 +2566,21 @@ form.ap button{font:inherit;padding:3px 12px;border-radius:6px;border:1px solid 
 .progline{font-size:13px;margin-bottom:8px}.progline button.flt{font:inherit;background:none;border:0;padding:0;color:var(--fg);text-decoration:underline dotted;cursor:pointer}.progline button.flt.on{font-weight:700}
 .you{border:1px solid var(--fail);border-radius:8px;padding:8px 12px;margin:8px 0;background:color-mix(in srgb,var(--fail) 5%,transparent)}.you.ok{border-color:var(--line);background:none;color:var(--muted)}
 .you-h{font-weight:700;color:var(--fail);margin-bottom:2px}.you ol{margin:0;padding-left:20px}.you li{margin:4px 0}.you button.flt{font-size:12px;border:1px solid var(--line);background:var(--bg);color:var(--fg);border-radius:4px;padding:0 6px;cursor:pointer}
+.top{position:sticky;top:0;z-index:40;align-items:center;flex-wrap:nowrap;min-width:0}
+.top h2 a.home{color:inherit;text-decoration:none}.top h2{white-space:nowrap}
+#crumb{display:flex;align-items:center;gap:6px;min-width:0;font-size:13.5px;color:#cfd3da;overflow:hidden}#crumb[hidden]{display:none}
+#crumb a{color:#cfd3da;text-decoration:none;white-space:nowrap}#crumb a:hover{color:#fff;text-decoration:underline}
+#crumb i{font-style:normal;color:#6b7488}#crumb span{color:#fff;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+body.is-detail .side,body.is-detail .tchip,body.is-detail #devboard,body.is-detail .top small{display:none}
+body.is-detail .top h2{font-size:13.5px;font-weight:500;opacity:.7}body.is-detail .top h2:after{content:'/';margin-left:8px;color:#6b7488}
+.side{top:var(--toph,44px)}
+table.tbl{display:block;max-width:100%;overflow-x:auto}
+.tchip,.top .devs{position:relative;margin:0;font-size:12.5px;align-self:center}
+.tchip>summary,.top .devs>summary{list-style:none;cursor:pointer;padding:3px 10px;border-radius:999px;border:1px solid rgba(255,255,255,.25);color:#cfd3da;white-space:nowrap}
+.tchip>summary::-webkit-details-marker,.top .devs>summary::-webkit-details-marker{display:none}
+.top .devs>summary b{font-weight:500;color:inherit}.top .devs .t-bad{color:#ff9aa9}.tchip.bad>summary{border-color:#ff9aa9;color:#ffb3bf}
+.tpop,.top .devs-pop{position:absolute;top:calc(100% + 8px);left:0;z-index:70;width:min(680px,calc(100vw - 32px));max-height:60vh;overflow:auto;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:10px;box-shadow:0 16px 40px rgba(0,0,0,.25);padding:10px 14px;line-height:1.6}
+@media (max-width:760px){.tpop,.top .devs-pop{position:fixed;left:16px;right:16px;top:56px;width:auto}}
 .devs{margin:6px 16px;font-size:13px}.devs summary{cursor:pointer}.devs ul{margin:4px 0 4px 18px;padding:0}.devs li{margin:2px 0}.devs li.dv-bad{color:var(--fail)}.devs li.dv-warn{color:var(--warn,#b7791f)}
 .fresh{position:fixed;top:8px;right:12px;z-index:50;background:var(--bg);border:1px solid var(--fail);color:var(--fg);border-radius:6px;padding:4px 10px;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.12)}.fresh a{margin-left:6px}
 .stg{font-size:11px;padding:1px 6px;border-radius:4px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}.stg-review{border-color:var(--fail);color:var(--fail)}.stg-done{border-color:var(--pass);color:var(--pass)}.stg-cant{border-color:var(--warn,#b7791f);color:var(--warn,#b7791f)}
@@ -2053,7 +2599,7 @@ form.ap button{font:inherit;padding:3px 12px;border-radius:6px;border:1px solid 
 .shot-th img{height:56px;border-radius:4px;border:1px solid var(--line);display:block}
 
 .dot.pass{background:var(--pass)}.dot.fail{background:var(--fail)}.dot.mixed{background:var(--mixed)}.dot.wip{background:var(--wip)}
-.main{flex:1;min-width:0;padding:20px 24px}
+.main{max-width:1440px;margin:0 auto;min-width:0;padding:20px 24px}
 h1{font-size:20px;margin:0 0 4px}.meta{color:var(--faint);font-size:12px;margin-bottom:10px}
 .phead{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .copylink{margin-left:auto;border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:6px;font-size:12px;padding:4px 11px;cursor:pointer;white-space:nowrap;font:inherit;font-size:12px}
@@ -2092,7 +2638,8 @@ li.node{margin:6px 0}
 .nhead b{font-weight:620}
 code.nid{font-family:var(--mono);font-size:10.5px;color:var(--faint)}
 .mm-gt{font-weight:600;color:var(--muted)}
-details.rvchip{display:inline-block}details.rvchip>summary{list-style:none;cursor:pointer}details.rvchip ol{margin:6px 0 0 18px;font-size:12px}
+.eb-br{margin:4px 0 4px 18px}.eb-br>summary{cursor:pointer}
+details.rvchip{display:inline-block}details.rvchip[open]{display:block;flex-basis:100%;margin-top:6px}details.rvchip>summary{list-style:none;cursor:pointer}details.rvchip .rv-body{margin-top:6px;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-weight:400;font-size:12px;line-height:1.6}details.rvchip ol{margin:0 0 6px 18px;padding:0;display:flex;flex-direction:column;gap:4px}details.rvchip .rv-fix{margin-top:6px}details.rvchip .rv-fix>summary{cursor:pointer;font-size:11.5px}details.rvchip .rv-fix pre{margin:4px 0 0;font-size:11px;white-space:pre-wrap;word-break:break-all}
 code.tag{font-family:var(--mono);font-size:10px;color:var(--muted);background:var(--line2);padding:0 4px;border-radius:3px}
 code.aid{font-family:var(--mono);font-size:10.5px;color:var(--muted)}
 li.as-li{font-size:12.5px;margin:3px 0;line-height:1.5}
@@ -2122,26 +2669,62 @@ h4{font-size:12px;color:var(--muted);margin:14px 0 2px}
 .evk{font-size:10.5px;color:var(--muted);font-weight:620;padding:6px 9px;background:var(--line2)}
 .evc pre{margin:0;padding:9px;font-family:var(--mono);font-size:11px;line-height:1.5;overflow:auto;max-height:260px;white-space:pre}
 .wild{background:var(--fail-bg);color:var(--fail);padding:8px 14px;font-size:12px}
-#lb{position:fixed;inset:0;background:rgba(0,0,0,.92);display:none;align-items:center;justify-content:center;z-index:9}
+#lb{position:fixed;inset:0;background:rgba(0,0,0,.92);display:none;align-items:center;justify-content:center;z-index:80}
 #lb img{max-width:92%;max-height:88%}#lb .x{position:absolute;top:8px;right:18px;color:#ccc;font-size:30px;cursor:pointer;z-index:2}
 #lb .txt{display:none;background:var(--panel);color:var(--ink);width:88%;max-height:86%;border-radius:10px;overflow:auto;padding:0}
 #lb .txt h6{margin:0;padding:10px 14px;font-size:12px;font-family:var(--mono);background:var(--line2);position:sticky;top:0}
 #lb .txt pre{margin:0;padding:12px 14px;font-family:var(--mono);font-size:11.5px;line-height:1.5;white-space:pre-wrap;word-break:break-word}
 code.ev.open{cursor:pointer;text-decoration:underline dotted}code.ev.open:hover{color:var(--ink);background:var(--line)}
+.d.st-soft,.eb-meter i.st-soft{background:var(--mixed)}.eb-st.st-soft{color:var(--mixed)}
+.ub-list{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:baseline;font-size:12px}
+.ub-item{display:inline-flex;align-items:baseline;gap:5px;flex-wrap:wrap}
+.ub{display:inline-block;padding:1px 6px;border-radius:99px;font-size:11px;font-weight:600;text-decoration:none;white-space:nowrap}
+.ub-ok{background:var(--pass-bg);color:var(--pass)}.ub-warn{background:var(--mixed-bg);color:var(--mixed)}.ub-bad{background:var(--fail-bg);color:var(--fail)}
+a.ub:hover{text-decoration:underline}
+.ub-ul{margin:6px 0 0;padding-left:18px;display:flex;flex-direction:column;gap:6px;font-size:12.5px}
 `;
+
+// ⌘K 跳转：需求、轮次、用例都能直接搜到，不用在侧栏里一层层找（只列有面板的）
+const PALETTE = [
+  ...DEMAND_NAV.map(({ did, dr }) => ({ k: did, t: (dr ? dr.demand.title : PLANS.find(p => p.demand === did)?.title) || did, s: '需求 ' + did })),
+  ...(pendingFindings.length ? [{ k: 'decide', t: '等你定的 finding', s: readyFindings.length + ' 条' }] : []),
+  ...demandRounds.flatMap(dr => dr.rf.rounds.map(rd => ({ k: `round:${dr.did}:${rd.id}`, t: `${dr.did} 第 ${rd.seq} 轮`, s: '轮次' }))),
+  ...cases.map(c => ({ k: `case:${c.case}`, t: c.title || c.case, s: '用例 ' + c.case })),
+  { k: 'allcases', t: '全部用例', s: '资产' }, { k: 'ops', t: '操作集', s: '资产' },
+].filter(x => PANELS.has(x.k));
+const PAL_JS = `<script>(function(){const P=AK_PAL;
+const pal=document.getElementById('pal');if(!pal)return;const inp=pal.querySelector('input'),ul=pal.querySelector('ul');let hits=[],ix=0;
+const e_=x=>String(x).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function render(){const ws=inp.value.trim().toLowerCase().split(' ').filter(Boolean);
+ hits=P.filter(x=>{const h=(x.t+' '+x.s+' '+x.k).toLowerCase();return ws.every(w=>h.includes(w));}).slice(0,60);
+ ix=Math.min(ix,Math.max(0,hits.length-1));
+ ul.innerHTML=hits.map((x,i)=>'<li class="'+(i===ix?'on':'')+'" data-k="'+e_(x.k)+'"><b>'+e_(x.t)+'</b><small>'+e_(x.s)+'</small></li>').join('')||'<li class="none">没有匹配的</li>';
+ const on=ul.querySelector('li.on');if(on)on.scrollIntoView({block:'nearest'});}
+function open(){pal.hidden=false;inp.value='';ix=0;render();inp.focus();}
+function close(){pal.hidden=true;}
+function go(k){close();if(pans.some(p=>p.dataset.k===k)){sel(k);window.scrollTo(0,0);}}
+document.getElementById('kbtn').addEventListener('click',open);
+document.addEventListener('keydown',e=>{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();pal.hidden?open():close();}
+ else if(e.key==='/'&&pal.hidden&&!/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)&&!document.activeElement.isContentEditable){e.preventDefault();open();}});
+inp.addEventListener('input',()=>{ix=0;render();});
+inp.addEventListener('keydown',e=>{if(e.key==='ArrowDown'){ix=Math.min(ix+1,hits.length-1);render();e.preventDefault();}
+ else if(e.key==='ArrowUp'){ix=Math.max(ix-1,0);render();e.preventDefault();}
+ else if(e.key==='Enter'&&hits[ix])go(hits[ix].k);else if(e.key==='Escape')close();});
+ul.addEventListener('click',e=>{const li=e.target.closest('li[data-k]');if(li)go(li.dataset.k);});
+pal.addEventListener('click',e=>{if(e.target===pal)close();});})();<\/script>`;
 
 const d = new Date(); const pad = n => String(n).padStart(2, '0');
 const now = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 
-const HTML = `<title>${esc(DASH.tabTitle || DASH.title || 'acceptkit 看板')}</title><style>${STYLE}</style>
-<div class="top"><button id="backbtn" class="backbtn" hidden title="回到上一个页面">← 返回</button><h2>${esc(DASH.title || ((PROJ.config.name || 'acceptkit') + ' · 验收看板'))}</h2><small>按需求组织 · 每个需求下列它跑过的用例与 run · 生成 ${esc(now)}</small></div>
-${wildBanner}
-<div id="devboard"></div>
-${decideBanner}
+const HTML = `<title>${esc(DASH.tabTitle || DASH.title || 'acceptkit 看板')}</title><style>${STYLE}${DESIGN}</style>
+<div class="top"><button id="backbtn" class="backbtn" hidden title="回到上一个页面">← 返回</button><h2><a class="home" href="#run=demands">${esc(DASH.title || ((PROJ.config.name || 'acceptkit') + ' · 验收看板'))}</a></h2><nav id="crumb" hidden></nav><small>生成 ${esc(now)}</small><div id="devboard"></div><button id="kbtn" class="kbtn" title="按 ⌘K 或 / 也能打开">搜索需求 / 用例 / 轮次 <kbd>⌘K</kbd></button></div>
 <div class="wrap"><div class="side">${nav}</div><div class="main">${panels}</div></div>
+<div id="pal" hidden><div class="pal-box"><input placeholder="输入需求号、用例名、标题里的字…（↑↓ 选，回车打开）" autocomplete="off"><ul></ul></div></div>
 <div id="lb"><span class="x">×</span><img/><div class="txt"><h6></h6><pre></pre></div></div>
 <script>
+const AK_PAL=${JSON.stringify(PALETTE).replace(/</g, '\\u003c')};
 const navs=[...document.querySelectorAll('.nav')],pans=[...document.querySelectorAll('.panel')];
+const DEMAND_KEYS=${JSON.stringify(DEMAND_NAV.map(x => x.did)).replace(/</g, '\\u003c')};
 // 选中态既写进本页 hash(#run=<demandId>), 也上报父页 —— 宿主页把它落到 ?run= 上,
 // 于是切 tab 回来 / 分享链接都能落回同一条需求。key 用 demand.id, 不用下标。
 // 浏览栈（点了名称跳过去之后必须能返回）：每次切面板记下来处，顶栏「← 返回」与浏览器后退都能回去
@@ -2149,20 +2732,28 @@ let curK=null;const backStack=[];const backBtn=document.getElementById('backbtn'
 function syncBack(){if(backBtn)backBtn.hidden=!backStack.length;}
 function sel(k,fromBack){if(curK&&curK!==k&&!fromBack){backStack.push(curK);if(backStack.length>50)backStack.shift();try{history.pushState({k},'','#run='+encodeURIComponent(k))}catch(e){}}
  curK=k;syncBack();
- navs.forEach(n=>n.classList.toggle('on',n.dataset.k===k));
  // 侧栏要能一眼看出现在在看哪个：选中的按钮看得见就高亮它；是隐藏的单次执行（链接直达）就高亮它所属的需求。都滚到看得见的地方
- const on=navs.find(n=>n.dataset.k===k);
+ const hit=navs.find(n=>n.dataset.k===k&&!n.dataset.did);const on=hit||(/^case:/.test(k)?navs.find(n=>n.dataset.k==='allcases'):null)||(DEMAND_KEYS.includes(k)||/^round:/.test(k)||navs.some(n=>n.dataset.k===k)?navs.find(n=>n.dataset.k==='demands'):null);
+ navs.forEach(n=>n.classList.toggle('on',n===on));
+ // 两种页面：标签本身（需求列表、等你定、用例清单…）是列表页，带全局导航和状态；其余是详情页，顶栏只有面包屑，全屏给内容
+ const detail=!hit;document.body.classList.toggle('is-detail',detail);
+ const cr=document.getElementById('crumb');if(cr){cr.hidden=!detail;if(detail){const it=AK_PAL.find(x=>x.k===k);const m=/^round:(.+):[^:]+$/.exec(k);
+  const par=m?AK_PAL.find(x=>x.k===m[1]):null;const ex=(s)=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  cr.innerHTML=(on?'<a href="#run='+encodeURIComponent(on.dataset.k)+'">'+ex(on.querySelector('b').textContent)+'</a><i>/</i>':'')
+   +(par?'<a href="#run='+encodeURIComponent(par.k)+'">'+ex(par.s.replace(/^需求 /,''))+'</a><i>/</i>':'')
+   +'<span>'+ex(it?it.t:k)+'</span>';}}
  const grp=on?(on.closest('details.dgrp')||(on.dataset.did&&document.querySelector('details.dgrp[data-did="'+CSS.escape(on.dataset.did)+'"]'))):null;
  document.querySelectorAll('details.dgrp').forEach(g=>g.classList.toggle('cur',g===grp));
  if(grp){grp.open=true;document.querySelectorAll('details.dgrp').forEach(g=>{if(g!==grp)g.open=false;});}
  const vis=on&&on.offsetParent?on:(grp?grp.querySelector('summary'):null);
  if(vis&&!fromBack)try{vis.scrollIntoView({block:'nearest'})}catch(e){}
  pans.forEach(p=>p.hidden=p.dataset.k!==k);
- const cur=pans.find(p=>p.dataset.k===k);if(cur&&cur.dataset.lazy!==undefined)loadPanel(cur);
+ const cur=pans.find(p=>p.dataset.k===k);if(cur&&cur.dataset.lazy!==undefined)loadPanel(cur);else if(cur)setTimeout(()=>afterPanel(cur),0);
  if(!fromBack&&!location.hash.endsWith(encodeURIComponent(k)))try{history.replaceState({k},'','#run='+encodeURIComponent(k))}catch(e){location.hash='run='+encodeURIComponent(k)}
  try{localStorage.setItem(${JSON.stringify(HOST_MSG + ':last:' + ROOT.split('/').pop())},k)}catch(e){}
  try{parent.postMessage({type:'${HOST_MSG}-run',run:k},'*')}catch(e){}}
-window.addEventListener('hashchange',()=>{const m=/run=([^&]+)/.exec(location.hash);if(!m)return;const k=decodeURIComponent(m[1]);if(k!==curK&&pans.some(p=>p.dataset.k===k)){sel(k);window.scrollTo(0,0);}});
+function notFound(k){let d=document.getElementById('notfound');if(!d){d=document.createElement('div');d.id='notfound';d.className='warnline';d.style.cssText='margin:8px 16px;padding:8px 12px;border:1px solid currentColor;border-radius:8px;font-weight:600';document.body.prepend(d);}d.textContent='找不到「'+k+'」：这个项目里没有这个需求 / 用例 / 运行（链接请用 acceptkit link 生成）。下面显示的是别的内容。';}
+window.addEventListener('hashchange',()=>{const m=/run=([^&]+)/.exec(location.hash);if(!m)return;const k=decodeURIComponent(m[1]);if(!pans.some(p=>p.dataset.k===k)){notFound(k);return;}const nf=document.getElementById('notfound');if(nf)nf.remove();if(k!==curK){sel(k);window.scrollTo(0,0);}});
 function goBack(){const k=backStack.pop();if(k){sel(k,true);window.scrollTo(0,0);}syncBack();}
 if(backBtn)backBtn.onclick=goBack;
 window.addEventListener('popstate',()=>{if(backStack.length)goBack();});
@@ -2182,8 +2773,9 @@ document.addEventListener('click',e=>{const a=e.target.closest('.caselink,.opref
 //  ① 跳过去看到一个关着的抽屉 = 这次点击没有任何可见结果（L7）；必须 open=true。
 //  ② 绝不写 location.hash —— hash 是面板路由（run=<session>），写成 case-node-x
 //     会让「复制链接 / 刷新」落到别的面板去（实测落到 allcases）。所以 preventDefault。
-document.addEventListener('click',e=>{const b=e.target.closest('.eb-v');if(!b)return;const eb=b.closest('.eb');eb.querySelectorAll('.eb-v').forEach(x=>x.classList.toggle('on',x===b));eb.querySelector('.eb-cfg').hidden=b.dataset.v!=='cfg';eb.querySelector('.eb-tree').hidden=b.dataset.v!=='tree';eb.querySelector('.eb-table').hidden=b.dataset.v!=='table';});
-function ebFilter(eb){const q=(eb.querySelector('.eb-q').value||'').toLowerCase().trim(),f=eb.querySelector('.eb-f').value;eb.querySelectorAll('.eb-row').forEach(r=>{r.hidden=(f&&r.dataset.st!==f)||(q&&!r.dataset.q.includes(q));});eb.querySelectorAll('.eb-case').forEach(c=>{c.hidden=(f&&!c.dataset.st.split(' ').includes(f))||(q&&!c.dataset.q.includes(q));});}
+document.addEventListener('click',e=>{const b=e.target.closest('.eb-v');if(!b)return;const eb=b.closest('.eb');eb.querySelectorAll('.eb-v').forEach(x=>x.classList.toggle('on',x===b));const cfg=eb.querySelector('.eb-cfg');if(cfg)cfg.hidden=b.dataset.v!=='cfg';eb.querySelector('.eb-tree').hidden=b.dataset.v!=='tree';eb.querySelector('.eb-table').hidden=b.dataset.v!=='table';});
+function ebFilter(eb){const q=(eb.querySelector('.eb-q').value||'').toLowerCase().trim(),f=eb.querySelector('.eb-f').value;eb.querySelectorAll('.eb-row').forEach(r=>{r.hidden=(f&&r.dataset.st!==f)||(q&&!r.dataset.q.includes(q));});eb.querySelectorAll('.eb-case').forEach(c=>{c.hidden=(f&&!c.dataset.st.split(' ').includes(f))||(q&&!c.dataset.q.includes(q));});eb.querySelectorAll('.eb-sf').forEach(sf=>{sf.hidden=![...sf.querySelectorAll('.eb-case')].some(c=>!c.hidden);});}
+document.addEventListener('click',e=>{const a=e.target.closest('a.hs-jump[data-audit]');if(!a)return;e.preventDefault();const el=document.getElementById(a.dataset.audit);if(!el)return;el.open=true;el.scrollIntoView({behavior:'smooth',block:'start'});});
 document.addEventListener('input',e=>{const eb=e.target.closest('.eb');if(eb&&e.target.matches('.eb-q,.eb-f'))ebFilter(eb);});
 document.addEventListener('change',e=>{const eb=e.target.closest('.eb');if(eb&&e.target.matches('.eb-f'))ebFilter(eb);});
 document.addEventListener('click',e=>{const a=e.target.closest('a.cchip');if(!a)return;
@@ -2205,7 +2797,7 @@ document.addEventListener('click',e=>{const a=e.target.closest('.opref');if(!a)r
 (function(){const K='${HOST_MSG}:open-trees';
  const read=()=>{try{return new Set(JSON.parse(sessionStorage.getItem(K)||'[]'))}catch(e){return new Set()}};
  const save=st=>{try{sessionStorage.setItem(K,JSON.stringify([...st]))}catch(e){}};
- window.__restoreOpen=root=>{const st=read();root.querySelectorAll('details.ctree[id]').forEach(d=>{if(st.has(d.id))d.open=true;});};
+ window.__restoreOpen=root=>{const st=read();root.querySelectorAll('details.ctree[id]').forEach(d=>{if(st.has(d.id))d.open=true;});root.querySelectorAll('details.rvchip').forEach(d=>{if(!d.dataset.rvb){d.dataset.rvb='1';d.addEventListener('click',e=>e.stopPropagation());}});};
  window.__restoreOpen(document);
  document.addEventListener('toggle',e=>{const d=e.target;
    if(!(d instanceof HTMLDetailsElement)||!d.id||!d.classList.contains('ctree'))return;
@@ -2218,24 +2810,31 @@ document.addEventListener('click',e=>{const a=e.target.closest('.opref');if(!a)r
    // 用 classList 不用正则：这段 JS 写在 JS 模板字符串里，反斜杠 b 会被当成退格转义吃掉，
    // 输出成 /<0x08>st-.../ —— 永远匹配不上，而且 grep 看上去完全正常（实测踩到）。
    // 同理：这段注释里一个反引号都不能有，否则直接把外层模板字符串断掉（也实测踩到两次）。
-   const BAD=['st-fail','st-blocked','st-todo'];
+   const BAD=['st-fail','st-blocked','st-gap','st-todo'];
    const pick=act==='all'?ds:act==='none'?[]:ds.filter(d=>BAD.some(c=>d.classList.contains(c)));
    ds.forEach(d=>{const want=pick.includes(d);if(d.open!==want)d.open=want;});});
 })();
-// 裁定页的条目链接 #run=decide&f=<Fxx>：切到裁定页，展开那一条并滚过去
-function focusFinding(id){const d=document.querySelector('details.dz[data-f="'+id+'"]');if(!d)return;d.open=true;d.scrollIntoView({block:'center'});d.classList.add('flash');setTimeout(()=>d.classList.remove('flash'),1600);}
+// 裁定页的条目链接 #run=decide&d=<D>&f=<Fxx>：切到裁定页，等懒加载完成后按 demand+finding 精确展开并滚过去
+let pendingFocus=null;
+function focusFinding(id,did){const p=document.querySelector('section.panel[data-k="decide"]');if(!p)return;
+ if(p.dataset.lazy!==undefined){pendingFocus={id,did};return;}
+ const selq=did?'details.dz[data-d="'+CSS.escape(did)+'"][data-f="'+CSS.escape(id)+'"]':'details.dz[data-f="'+CSS.escape(id)+'"]';
+ const d=p.querySelector(selq)||p.querySelector('details.dz[data-f="'+CSS.escape(id)+'"]');if(!d)return;
+ pendingFocus=null;d.open=true;d.scrollIntoView({block:'center'});d.classList.add('flash');setTimeout(()=>d.classList.remove('flash'),1600);}
 // 任何位置的「去裁定」都认（以前只认顶栏那条，轮次面板「等你」框里的同一个链接点了只改地址栏、页面不动）
 document.addEventListener('click',e=>{const a=e.target.closest('a[href^="#run=decide"]');if(!a)return;e.preventDefault();
- const f=/[&]f=([^&]+)/.exec(a.getAttribute('href'));sel('decide');if(f)focusFinding(decodeURIComponent(f[1]));else window.scrollTo(0,0);});
+ const href=a.getAttribute('href')||'',f=/[&]f=([^&]+)/.exec(href),dd=/[&]d=([^&]+)/.exec(href);sel('decide');if(f)focusFinding(decodeURIComponent(f[1]),dd?decodeURIComponent(dd[1]):'');else window.scrollTo(0,0);});
 (function(){const h=location.hash==='#decide'?'#run=decide':(location.hash||'');const m=/run=([^&]+)/.exec(h);let want=m?decodeURIComponent(m[1]):'';
- const ff=/[&]f=([^&]+)/.exec(h);if(ff)setTimeout(()=>focusFinding(decodeURIComponent(ff[1])),0);
+ const ff=/[&]f=([^&]+)/.exec(h),dd=/[&]d=([^&]+)/.exec(h);if(ff)setTimeout(()=>focusFinding(decodeURIComponent(ff[1]),dd?decodeURIComponent(dd[1]):''),0);
  const RUN2K=${JSON.stringify(RUN2K).replace(/</g, '\\u003c')};
  const has=k=>k&&pans.some(p=>p.dataset.k===k);
  if(!want)try{want=localStorage.getItem(${JSON.stringify(HOST_MSG + ':last:' + ROOT.split('/').pop())})||''}catch(e){}
  const known=has(want)||has(RUN2K[want]);if(!has(want)&&has(RUN2K[want]))want=RUN2K[want];
  // 没指定就落到最近活跃的那个需求的需求页
  const firstD=document.querySelector('details.dgrp');
- sel(known?want:(firstD?firstD.dataset.latest:(navs[0]&&navs[0].dataset.k)));})();
+ // 链接点名了一个不存在的需求 / 用例 / 运行：明说找不到，不静默落到别的需求上（实测用户以为整个结果都错了）
+ if(m&&!known)notFound(decodeURIComponent(m[1]));
+ sel(known?want:(firstD?firstD.dataset.latest:(has('demands')?'demands':(navs[0]&&navs[0].dataset.k))));})();
 // 在页面上直接裁定：POST 给管理页面，由它调 acceptkit plan decide 写回那一条（原话照抄）。
 // 裁定人由管理页面填（这台电脑的主人，project.mjs ownerIdentity）；原话是 owner 自己选 / 写的，页面不替他写。
 (function(){const URL_=${JSON.stringify(DECIDE_URL)};if(!URL_)return;
@@ -2250,20 +2849,22 @@ document.addEventListener('click',e=>{const a=e.target.closest('a[href^="#run=de
   b.disabled=true;msg.textContent='写入中…';
   try{const r=await fetch(URL_,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:back?'bounce':'decide',demand:d.dataset.d,finding:d.dataset.f,quote:q})});
    const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
-   d.classList.add('dz-done');d.open=false;d.querySelector('summary .dot').className='dot pass';
-   d.querySelector('summary').insertAdjacentHTML('beforeend',back?'<span class="bs self">已退回重写</span>':'<span class="bs ok">已定</span>');
-   const left=document.querySelectorAll('details.dz:not(.dz-done)').length;
+   const same='details.dz[data-d="'+CSS.escape(d.dataset.d)+'"][data-f="'+CSS.escape(d.dataset.f)+'"]';
+   document.querySelectorAll(same).forEach(x=>{if(x.classList.contains('dz-done'))return;x.classList.add('dz-done');x.open=false;const dot=x.querySelector('summary .dot');if(dot)dot.className='dot pass';x.querySelector('summary').insertAdjacentHTML('beforeend',back?'<span class="bs self">已退回重写</span>':'<span class="bs ok">已定</span>');});
+   const left=new Set([...document.querySelectorAll('details.dz[data-f]:not(.dz-done)')].map(x=>x.dataset.d+':'+x.dataset.f)).size;
    document.querySelectorAll('.needyou .ny-go b, [data-k=decide] .bs.bad').forEach(x=>{x.textContent=x.tagName==='B'?'等你定 '+left+' 条':String(left)});
-  }catch(err){msg.textContent='没写进去：'+err.message;b.disabled=false;}});})();
+  }catch(err){msg.classList.add('err');msg.textContent='没写进去：'+err.message;b.disabled=false;}});})();
 const lb=document.getElementById('lb');
 document.addEventListener('click',e=>{
  // 复制链接: 嵌在别的页面里时父页知道真实地址, 由它拼链接并写剪贴板；单独打开（acceptkit serve）时自己拼。
  if(e.target.classList.contains('copylink')){
    if(parent===window){var u=location.origin+location.pathname+location.search+'#run='+encodeURIComponent(e.target.dataset.k),b=e.target;
-     var done=function(){b.textContent='✓ 已复制';b.classList.add('done');setTimeout(function(){b.textContent='🔗 复制链接';b.classList.remove('done')},1600)};
+     var done=function(){b.textContent='✓ 已复制';b.classList.add('done');setTimeout(function(){b.textContent='复制链接';b.classList.remove('done')},1600)};
      if(navigator.clipboard)navigator.clipboard.writeText(u).then(done,function(){prompt('复制这个链接',u)});else prompt('复制这个链接',u);}
    else{try{parent.postMessage({type:'${HOST_MSG}-copy',run:e.target.dataset.k},'*')}catch(x){}}}
  else if(e.target.matches('.gcell img')){lb.querySelector('img').src=e.target.src;
+   lb.querySelector('img').style.display='';lb.querySelector('.txt').style.display='none';lb.style.display='flex';}
+ else if(e.target.matches('code.ev.shot.open')){lb.querySelector('img').src=e.target.dataset.img;
    lb.querySelector('img').style.display='';lb.querySelector('.txt').style.display='none';lb.style.display='flex';}
  else if(e.target.matches('code.ev.open')){
    var d=EV()[e.target.dataset.ev];if(!d)return;
@@ -2278,8 +2879,24 @@ document.addEventListener('click',e=>{
 // 本地文件打开的看板面板全在页面里，不走这里。
 function loadPanel(p){delete p.dataset.lazy;p.innerHTML='<div class="meta">加载中…</div>';
  fetch('panel?k='+encodeURIComponent(p.dataset.k)).then(function(r){if(!r.ok)throw new Error(r.status);return r.json()}).then(function(j){
-  p.innerHTML=j.html;Object.assign(EV(),j.ev||{});if(window.__restoreOpen)window.__restoreOpen(p);},
+  p.innerHTML=j.html;Object.assign(EV(),j.ev||{});if(window.__restoreOpen)window.__restoreOpen(p);afterPanel(p);if(p.dataset.k==='decide'&&pendingFocus)focusFinding(pendingFocus.id,pendingFocus.did);},
  function(e){p.dataset.lazy='';p.innerHTML='<div class="meta">没取到这一页（'+e.message+'），刷新再试</div>';});}
+// 按需取：管理页面起的看板向服务要（panel?k=…）；本地文件打开的看板内容都在页面里，从隐藏面板里拿
+const SERVED=!!document.querySelector('meta[name=ak-gen]');
+function fetchFrag(k){return fetch('panel?k='+encodeURIComponent(k)).then(function(r){if(!r.ok)throw new Error(r.status);return r.json()}).then(function(j){Object.assign(EV(),j.ev||{});return j.html;});}
+function roundHtml(k){if(SERVED)return fetchFrag(k);const s=pans.find(p=>p.dataset.k===k);return Promise.resolve(s?s.innerHTML:'<div class="dim">这一轮没有内容</div>');}
+// 需求页里切轮次：只有点中的那一轮取完整详情
+function showRound(btn){const sw=btn.closest('.rswitch'),body=sw.querySelector('.rbody'),k=btn.dataset.rk;
+ sw.querySelectorAll('.rtab').forEach(b=>b.classList.toggle('on',b===btn));body.dataset.rk=k;body.innerHTML='<div class="meta">加载中…</div>';
+ roundHtml(k).then(function(h){if(body.dataset.rk!==k)return;body.innerHTML=h;if(window.__restoreOpen)window.__restoreOpen(body);},function(e){body.innerHTML='<div class="meta">没取到这一轮（'+e.message+'），再点一次</div>';});}
+document.addEventListener('click',e=>{const b=e.target.closest('.rtab');if(b){e.preventDefault();showRound(b);}});
+// 点开才取的大块（按改动面看用例）
+document.addEventListener('toggle',e=>{const d=e.target;if(!d.matches||!d.matches('details.lazyfrag')||!d.open)return;const body=d.querySelector('.fragbody');if(!SERVED||body.dataset.done)return;
+ body.dataset.done='1';body.innerHTML='<div class="meta">加载中…</div>';fetchFrag(d.dataset.fk).then(function(h){body.innerHTML=h;if(window.__restoreOpen)window.__restoreOpen(body);},function(e){delete body.dataset.done;body.innerHTML='<div class="meta">没取到（'+e.message+'），收起再点开试试</div>';});},true);
+// 面板出现以后：需求页默认取最新一轮；需求列表逐行补「等你 N 件」（一次只取一行：看板进程一次只算一件，别把你点的那一页挤在后面）
+let todoQ=Promise.resolve();
+function afterPanel(p){p.querySelectorAll('details.lazyfrag.auto').forEach(d=>{if(!d.open)d.open=true;});const t=p.querySelector('.rswitch .rtab');const body=p.querySelector('.rswitch .rbody');if(t&&body&&!body.dataset.rk)showRound(t);
+ if(SERVED)p.querySelectorAll('.dl-todo:not([data-done])').forEach(el=>{el.dataset.done='1';todoQ=todoQ.then(()=>fetchFrag('todo:'+el.dataset.did).then(h=>{el.innerHTML=h;},()=>{}));});}
 // 「等你」里直接批评审单：POST 给管理页面，由它调 acceptkit plan approve（名字和原话是 owner 自己填的，页面不替任何人签）
 document.addEventListener('submit',e=>{if(e.target.closest('form.ap'))e.preventDefault();});
 document.addEventListener('click',async e=>{const btn=e.target.closest('form.ap button[data-a]');if(!btn)return;e.preventDefault();const f=btn.closest('form.ap');
@@ -2289,12 +2906,12 @@ document.addEventListener('click',async e=>{const btn=e.target.closest('form.ap 
  if(!confirm('将以 '+${JSON.stringify(OWNER)}+' 的身份记录：'+btn.textContent.trim()+(note?'。'+note:'')))return;
  const u=${JSON.stringify(DECIDE_URL)};msg.textContent='写入中…';
  try{const r=await fetch(u,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:act,demand:f.dataset.d,note,button:btn.textContent.trim()})});
-  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);msg.textContent=act==='approve'?'已批准，刷新后生效':'已退回，执行者会照你的意见改';f.querySelectorAll('button').forEach(x=>x.disabled=true);}
- catch(err){msg.textContent='没写进去：'+err.message}});
+  const j=await r.json();if(j.held){msg.className='ap-msg okmsg';msg.textContent=j.error;f.querySelectorAll('button').forEach(x=>x.disabled=true);setTimeout(()=>location.reload(),3000);return;}if(!r.ok)throw new Error(j.error||r.status);msg.className='ap-msg okmsg';msg.textContent=act==='approve'?'已批准，刷新后生效':'已退回，执行者会照你的意见改';f.querySelectorAll('button').forEach(x=>x.disabled=true);}
+ catch(err){msg.className='ap-msg err';msg.textContent='没写进去：'+err.message}});
 document.addEventListener('click',e=>{const b=e.target.closest('button.ln-all');if(!b)return;e.preventDefault();const box=b.closest('.lanes');const ds=[...box.querySelectorAll('details.ln')];const open=!ds.every(d=>d.open);ds.forEach(d=>d.open=open);b.textContent=open?'全部收起':'全部展开';});
 // 本机设备一条：管理页面现取（device-board.mjs），本地文件打开的看板取不到就不显示
 (function(){const el=document.getElementById('devboard');if(!el||!document.querySelector('meta[name=ak-gen]'))return;
- const load=()=>fetch('devices',{cache:'no-store'}).then(r=>r.ok?r.text():'').then(h=>{if(!h)return;const open=el.querySelector('details')?.open;el.innerHTML=h;const d=el.querySelector('details');if(d&&open!==undefined)d.open=open;}).catch(()=>{});
+ const load=()=>fetch('devices',{cache:'no-store'}).then(r=>r.ok?r.text():'').then(h=>{if(!h)return;const open=el.querySelector('details')?.open;el.innerHTML=h;const d=el.querySelector('details');if(d)d.open=open===undefined?false:open;}).catch(()=>{});
  load();setInterval(load,15000);})();
 // 「等你」里直接答阻塞：POST 给管理页面，由它调 acceptkit blockers --ack（身份由服务填，原话是你写的）
 document.addEventListener('submit',async e=>{const f=e.target.closest('form.ak');if(!f)return;e.preventDefault();
@@ -2304,9 +2921,36 @@ document.addEventListener('submit',async e=>{const f=e.target.closest('form.ak')
  msg.textContent='写入中…';
  try{const r=await fetch(${JSON.stringify(DECIDE_URL)},{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'ack',demand:f.dataset.d,blockers:f.dataset.b.split(','),note})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
-  const li=f.closest('li');const done=document.createElement('div');done.className='ask-done';done.textContent='✓ 已答：'+note+'。执行者会照你的话重测，这一条刷新后从「等你」里移走';
-  f.replaceWith(done);if(li){li.classList.add('answered');li.querySelectorAll(':scope > .dim').forEach(x=>x.hidden=true);}}
- catch(err){msg.textContent='没写进去：'+err.message}});
+  const li=f.closest('li'),blk=f.closest('details.dz-blk');const done=document.createElement('div');done.className='ask-done';done.textContent='✓ 已答：'+note+'。执行者会照你的话重测，这一条刷新后从「等你」里移走';
+  f.replaceWith(done);if(blk){blk.classList.add('dz-done');blk.querySelector('summary')?.insertAdjacentHTML('beforeend','<span class="bs ok">已答</span>');}
+  if(li){li.classList.add('answered');li.querySelectorAll(':scope > .dim').forEach(x=>x.hidden=true);}}
+ catch(err){msg.classList.add('err');msg.textContent='没写进去：'+err.message}});
+// 「等你」里卡片自带答法的（提问、测法建议、跑不了的用例）：只回传答的是哪件、选了第几个、写了什么，命令由服务端从卡片里取
+document.addEventListener('submit',async e=>{const f=e.target.closest('form.aw');if(!f)return;e.preventDefault();
+ const msg=f.querySelector('.ap-msg'),pk=f.querySelector('input[name=pick]:checked'),note=f.note.value.trim();
+ if(!pk&&f.dataset.pick==='required'){msg.classList.add('err');msg.textContent='先选一项';return;}
+ if(!pk&&!note){msg.classList.add('err');msg.textContent='选一项，或写下你的答复';f.note.focus();return;}
+ const said=(pk?pk.closest('label').querySelector('b').textContent:'')+(note?(pk?'：':'')+note:'');
+ if(!confirm('将以 '+${JSON.stringify(OWNER)}+' 的身份记下：'+said))return;
+ msg.classList.remove('err');msg.textContent='写入中…';
+ try{const r=await fetch(${JSON.stringify(DECIDE_URL)},{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'answer',demand:f.dataset.d,key:f.dataset.k,choice:pk?pk.value:null,note})});
+  const j=await r.json();
+  if(j.held){msg.classList.add('err');msg.textContent=j.error;f.querySelector('button').disabled=true;setTimeout(()=>location.reload(),3000);return;}
+  if(!r.ok)throw new Error(j.error||r.status);
+  const done=document.createElement('div');done.className='ap-msg okmsg';done.textContent='已记下：'+said+'。执行者会照这个接着做';
+  f.replaceWith(done);f.closest('details')?.classList.add('dz-done');}
+ catch(err){msg.classList.add('err');msg.textContent='没写进去：'+err.message}});
+// 停摆需求页上的归档 / 标记已接替操作
+document.addEventListener('click',async e=>{const b=e.target.closest('button.dm-close');if(!b)return;e.preventDefault();
+ const d=b.dataset.d,st=b.dataset.st,sup=b.dataset.sup||'';
+ const tip=st==='superseded'?'确认将 '+d+' 标记为「已由 '+sup+' 接替」并归档？':'确认取消并归档 '+d+'？';
+ if(!confirm(tip))return;
+ const box=b.closest('.rule'),msg=box?.querySelector('.dm-msg');
+ b.disabled=true;if(msg)msg.textContent=' 提交中…';
+ try{const r=await fetch(${JSON.stringify(DECIDE_URL)},{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'close-demand',demand:d,status:st,superseded_by:sup||undefined})});
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
+  if(msg)msg.textContent=' ✓ 已归档，正在刷新…';setTimeout(()=>location.reload(),600);}
+ catch(err){b.disabled=false;if(msg)msg.textContent=' 失败：'+err.message;}});
 // 「等你」和进度条上的筛选：只看这一类用例（再点「看全部」恢复）
 document.addEventListener('click',e=>{const b=e.target.closest('button.flt');if(!b)return;const pan=b.closest('.panel');if(!pan)return;const f=b.dataset.f;
  pan.querySelectorAll('button.flt').forEach(x=>x.classList.toggle('on',x===b&&!!f));
@@ -2316,7 +2960,9 @@ document.addEventListener('click',e=>{const b=e.target.closest('button.flt');if(
 // 页面会过时：管理页面出的看板定时问一次「数据变了没」（/version），变了就在右上角说，点一下刷新；
 // 后台正在重新生成也说一声。本地文件打开的看板取不到 /version，什么都不显示。
 (function(){const m=document.querySelector('meta[name=ak-gen]');if(!m)return;const gen=Number(m.content);
- const chip=document.createElement('div');chip.className='fresh';chip.hidden=true;document.body.appendChild(chip);
+ const chip=document.createElement('div');chip.className='fresh';chip.hidden=true;
+ const topEl=document.querySelector('.top'),kbtn=document.getElementById('kbtn');
+ if(topEl&&kbtn)topEl.insertBefore(chip,kbtn);else document.body.appendChild(chip);
  const hm=t=>new Date(t).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
  async function poll(){try{const j=await (await fetch('version',{cache:'no-store'})).json();
   if(j.gen>gen){chip.hidden=false;chip.innerHTML='数据有更新（'+hm(j.gen)+'），这页是 '+hm(gen)+' 的<a href="">刷新</a>';}
@@ -2326,8 +2972,9 @@ document.addEventListener('click',e=>{const b=e.target.closest('button.flt');if(
 function EV(){if(!window.__EV){try{window.__EV=JSON.parse(document.getElementById('evdata').textContent)}catch(x){window.__EV={}}}return window.__EV}
 window.addEventListener('message',e=>{if(e.data&&e.data.type==='${HOST_MSG}-copied'){
  var b=document.querySelector('.panel:not([hidden]) .copylink');
- if(b){b.textContent='✓ 已复制';b.classList.add('done');setTimeout(function(){b.textContent='🔗 复制链接';b.classList.remove('done')},1600)}}});
+ if(b){b.textContent='✓ 已复制';b.classList.add('done');setTimeout(function(){b.textContent='复制链接';b.classList.remove('done')},1600)}}});
 </script>
+${PAL_JS}
 <script id="evdata" type="application/json">__EVDATA__</script>`;
 
 // 证据内容随页面内联（点 chip 在浮层里看）。必须在最后拼：chip 渲染完才知道收了哪些文件。
@@ -2354,7 +3001,7 @@ function serveWorker() {
   process.on('message', m => {
     if (m?.type !== 'panel') return;
     try {
-      const render = PANELS.get(String(m.k));
+      const render = PANELS.get(String(m.k)) || FRAGS.get(String(m.k));
       if (!render) return process.send({ id: m.id, body: null });
       const html = render().replace(/^\s*<section\b[^>]*>/, '').replace(/<\/section>\s*$/, '');
       const ev = {};

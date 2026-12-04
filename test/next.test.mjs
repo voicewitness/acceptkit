@@ -49,7 +49,7 @@ test('需求不存在：拒收是一句能照着改的话，--json 输出 refuse
 
 test('执行者只能在记录用户授权及适用范围后批准评审单', async () => {
   const dir = project();
-  ok(dir, 'plan', 'new', 'D1', '--title', '首页问候', '--platform', 'web');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   const base = ['plan', 'approve', 'D1', '--by', 'codex', '--quote', '已核对变更和用例断言'];
   assert.match(ak(dir, ...base).stderr, /--delegated-by/);
@@ -65,7 +65,7 @@ test('执行者只能在记录用户授权及适用范围后批准评审单', as
 
 test('一个需求从评审单到报告，每一步的卡片种类和顺序（报告由工具自动出）', () => {
   const dir = project();
-  ok(dir, 'plan', 'new', 'D1', '--title', '首页问候', '--platform', 'web');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
   assert.deepEqual(kinds(dir), ['plan_draft']);
 
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
@@ -99,6 +99,12 @@ test('一个需求从评审单到报告，每一步的卡片种类和顺序（�
   assert.equal(pc.kind, 'plan'); assert.equal(pc.approved, true); assert.equal(pc.quote, '可以');
   ok(dir, 'plan', 'decide', 'D1', '--finding', 'F1', '--by', 'owner', '--quote', '换行');
   ok(dir, 'plan', 'settle', 'D1', '--finding', 'F2', '--kind', 'executor', '--note', '自己查清了');
+  // owner 定了 F1：执行者要照着做、记下做了什么（不然等他答的执行者醒来看到空清单会当做完了）
+  cs = cards(dir);
+  assert.deepEqual(cs.map(c => c.kind), ['owner_answered', 'run_needed']);
+  assert.deepEqual(cs[0].ids, ['F1']);
+  assert.match(cs[0].note, /plan follow D1 --id F1/);
+  ok(dir, 'plan', 'follow', 'D1', '--id', 'F1', '--note', '标题区改成自动换行');
   cs = cards(dir);
   assert.deepEqual(cs.map(c => c.kind), ['run_needed']);
   assert.equal(cs[0].note, 'acceptkit run c1 --demand D1');
@@ -154,7 +160,7 @@ test('一个需求从评审单到报告，每一步的卡片种类和顺序（�
 
 test('端上运行先要设备；阻塞项：等外部的问人，自己的能力缺口不问人', () => {
   const dir = project('ios');
-  ok(dir, 'plan', 'new', 'D1', '--title', '首页问候', '--platform', 'ios');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'ios');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   ok(dir, 'run', 'c1', '--demand', 'D1');
@@ -206,7 +212,7 @@ test('被测代码变了：出 round_stale，且只读不写轮次文件', () =>
   mkdirSync(repo);
   const git = (...a) => spawnSync('git', ['-C', repo, '-c', 'user.email=t@example.com', '-c', 'user.name=t', ...a], { encoding: 'utf8' });
   git('init', '-q'); writeFileSync(join(repo, 'a.txt'), '1'); git('add', '.'); git('commit', '-qm', 'first');
-  ok(dir, 'plan', 'new', 'D1', '--title', '首页问候', '--platform', 'web');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   mkdirSync(join(dir, 'state/rounds'), { recursive: true });
@@ -221,7 +227,7 @@ test('被测代码变了：出 round_stale，且只读不写轮次文件', () =>
 
 test('截不了图的 UI 节点：断言判不了且进了台账，或这一步登记了取证手段的问题，就不再要过程截图，能出 report_due', () => {
   const dir = project();
-  ok(dir, 'plan', 'new', 'D1', '--title', '首页问候', '--platform', 'web');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   ok(dir, 'run', 'c1', '--demand', 'D1');
@@ -235,7 +241,7 @@ test('截不了图的 UI 节点：断言判不了且进了台账，或这一步�
 
   // 没有断言结论、但执行者把这一步登记成取证手段的问题：也不再出 step_todo
   const dir2 = project();
-  ok(dir2, 'plan', 'new', 'D1', '--title', '首页问候', '--platform', 'web');
+  ok(dir2, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
   ok(dir2, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ok(dir2, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   ok(dir2, 'run', 'c1', '--demand', 'D1');
@@ -247,7 +253,7 @@ test('截不了图的 UI 节点：断言判不了且进了台账，或这一步�
 
 test('看板上「待测」的断言，next 都要有卡片：轮次重置了旧结论要开新运行；评审单没批时挂到批准卡片上', () => {
   const dir = project();
-  ok(dir, 'plan', 'new', 'D1', '--title', '首页问候', '--platform', 'web');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   // 一条跑过、记了 pass 的运行（证据时刻 2026-01-01）
   const rd = join(dir, 'runs', 'r1');
@@ -282,7 +288,7 @@ test('评审单中途加用例：只挡新加的那条；阶段按用例算；�
   writeFileSync(join(dir, 'cases', 'c2.case.json'), JSON.stringify({ case: 'c2', title: '首页副标题', platform: 'web',
     classifications: { carrier: ['page'] },
     tree: [{ op: '打开「首页」', tags: { carrier: 'page' }, shows: ['欢迎'], expect: [{ id: 'E1', assert: '问候语下面显示「欢迎回来」' }] }] }));
-  ok(dir, 'plan', 'new', 'D1', '--title', '首页问候', '--platform', 'web');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   ok(dir, 'run', 'c1', '--demand', 'D1');
@@ -329,7 +335,7 @@ test('局部重跑：继承自更早一轮的断言不出 expect_todo，只有�
   const c = JSON.parse(readFileSync(cf, 'utf8'));
   c.tree[0].expect.push({ id: 'E2', assert: '问候语用的是用户的昵称' });
   writeFileSync(cf, JSON.stringify(c));
-  ok(dir, 'plan', 'new', 'D1', '--title', '首页问候', '--platform', 'web');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   const old = new Date('2026-01-01T00:00:00Z');
@@ -351,7 +357,7 @@ test('局部重跑：继承自更早一轮的断言不出 expect_todo，只有�
 
 test('owner 退回评审单：执行者拿到「照意见改」的卡片，退回只对那一版有效，批准后清掉', () => {
   const dir = project();
-  ok(dir, 'plan', 'new', 'D1', '--title', '首页问候', '--platform', 'web');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   assert.equal(cards(dir)[0].on_reject.command, 'plan_return');
   assert.match(ak(dir, 'plan', 'return', 'D1', '--by', 'agent', '--quote', '不行').stderr, /执行者自己/);
@@ -371,7 +377,7 @@ test('owner 退回评审单：执行者拿到「照意见改」的卡片，退�
 
 test('结论来自一张 app 截图都没有的运行：不出 report_due，出 shot_missing（开新运行重测），用例停在「执行」', async () => {
   const dir = project('android');
-  ok(dir, 'plan', 'new', 'D1', '--title', '首页问候', '--platform', 'android');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'android');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   // 规则加上之前记的：pass、证据是文本、复核过、运行里一张图都没有
@@ -392,7 +398,7 @@ test('结论来自一张 app 截图都没有的运行：不出 report_due，出 
 
 test('看板最新一轮能完整生成：能信几成、等你（待批的用例、阻塞问题原文）、六栏泳道', () => {
   const dir = project('android');
-  ok(dir, 'plan', 'new', 'D1', '--title', '首页问候', '--platform', 'android');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'android');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语（窄屏也要完整）', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   // 批准之后中途加一条：只有它等批准
@@ -409,7 +415,7 @@ test('看板最新一轮能完整生成：能信几成、等你（待批的用�
   const r = spawnSync(process.execPath, [join(dirname(BIN), '..', 'core', 'dashboard.mjs'), out], { cwd: dir, encoding: 'utf8', env: { ...process.env, ACCEPTKIT_PROJECT: dir, HOME: dir } });
   assert.equal(r.status, 0, r.stderr);
   const html = readFileSync(out, 'utf8');
-  assert.match(html, /条断言能信几成/);
+  assert.match(html, /进度：\d+ 条断言，\d+ 条有结论/);
   // 链接直接带运行号（#run=r1）也要落到它那一轮，不能掉到第一个需求上
   assert.match(html, /const RUN2K=\{"r1":"round:D1:[^"]+"/);
   assert.match(html, /同不同意把 1 条用例加进这次验收/);
@@ -422,7 +428,7 @@ test('看板最新一轮能完整生成：能信几成、等你（待批的用�
   const html2 = readFileSync(out, 'utf8');
   assert.match(html2, /答 1 个问题/); assert.match(html2, /测试账号是你给一个，还是这条先不测？/);
   assert.match(html2, /为什么问你：账号只有你能申请/); assert.match(html2, /1\. 给账号 =&gt; 今天能测完/); assert.match(html2, /执行者推荐：给账号/);
-  for (const col of ['等你批准', '待开跑', '正在测', '待复核', '验不了', '完成']) assert.match(html, new RegExp(col));
+  assert.match(html, /class="ln2-row"/, '一个改动面一行：进度 + 还差什么'); assert.match(html, /\d+\/\d+ 完成/);
   assert.match(html, /<b>首页加了问候语<\/b>/, '泳道名只留一句人话');
   // 答阻塞：执行者签不了；用户的答复进审批表
   assert.match(ak(dir, 'blockers', 'D1', '--ack', 'B1', '--answer', '给你', '--by', 'agent').stderr, /执行者自己/);
@@ -435,7 +441,7 @@ test('shot_missing 与看板红条同一口径：按当前结论出自哪个运�
   const dir = project('android');
   writeFileSync(join(dir, 'cases', 'c2.case.json'), JSON.stringify({ case: 'c2', title: '设置页', platform: 'android',
     classifications: { carrier: ['page'] }, tree: [{ op: '打开设置', tags: { carrier: 'page' }, expect: [{ id: 'E1', assert: '设置页有开关' }, { id: 'E2', assert: '开关默认关' }] }] }));
-  ok(dir, 'plan', 'new', 'D1', '--title', '问候与设置', '--platform', 'android');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '问候与设置', '--platform', 'android');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S2', '--change', '设置页加了开关', '--reuse', 'c2', '--risk', '开关不对', '--uncovered', '其他页');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
@@ -474,11 +480,11 @@ test('挂错需求的运行：next 只出改挂卡；refile 有护栏（评审�
   const dir = project('web');
   writeFileSync(join(dir, 'cases', 'c9.case.json'), JSON.stringify({ case: 'c9', title: '别的需求的用例', platform: 'web', origin: { id: 'D2' },
     classifications: { carrier: ['page'] }, tree: [{ op: '打开', tags: { carrier: 'page' }, expect: [{ id: 'E1', assert: '页面打开' }] }] }));
-  ok(dir, 'plan', 'new', 'D1', '--title', '首页问候', '--platform', 'web');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
-  ok(dir, 'plan', 'new', 'D2', '--title', '别的需求', '--platform', 'web');
-  ok(dir, 'plan', 'new', 'D3', '--title', '不相干的需求', '--platform', 'web');
+  ok(dir, 'plan', 'new', 'D2', '--no-code', '--why', '夹具：没有代码改动', '--title', '别的需求', '--platform', 'web');
+  ok(dir, 'plan', 'new', 'D3', '--no-code', '--why', '夹具：没有代码改动', '--title', '不相干的需求', '--platform', 'web');
   ok(dir, 'run', 'c1', '--demand', 'D1');
   const r1 = runId(dir);
   // 当初绕过评审闸开在 D1 名下的 c9 运行，上面挂着一条阻塞
@@ -512,4 +518,17 @@ test('挂错需求的运行：next 只出改挂卡；refile 有护栏（评审�
   const d2 = readFileSync(join(dir, 'state', 'blockers', 'D2.jsonl'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
   assert.deepEqual(d2.map(b => [b.run, b.expect, !!b.resolved]), [['r9', 'E1', false]]);
   assert.ok(!cards(dir).some(c => c.kind === 'run_misfiled'));
+});
+
+test('批准卡口过不了（没盲审 / 没走查或走查后又改过）：不把「批准」交给 owner，先成执行者的活', () => {
+  const dir = project();
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
+  ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
+  assert.ok(cards(dir).some(c => c.subject === 'plan_approval'), '没接入评审门槛：照常请 owner 批');
+  assert.match(ak(dir, 'doctor', '--fix').stdout, /评审门槛已接入/);   // 夹具缺构建等设置，doctor 照样报非 0，这里只要门槛接入
+  const cs = cards(dir);
+  assert.ok(!cs.some(c => c.subject === 'plan_approval'), '门槛接入后用例没盲审、没走查：owner 点了也批不了，不该出现');
+  const d = cs.find(c => c.kind === 'plan_draft');
+  assert.ok(d, '变成执行者改评审单的活');
+  assert.match(JSON.stringify(d), /c1[\s\S]*走查/);
 });

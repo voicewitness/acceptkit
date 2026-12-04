@@ -61,10 +61,10 @@ test("自动批准：加判据 / 换观测 → 直接通过；删判据 → 判�
   const more = clone(); more.tree[0].expect[0].observe.checks.push({ pick: "read.y", predicate: { eq: "US" } }); more.tree[0].expect[0].observe.op = "b";
   assert.equal(classifyCaseEdit(base, more).tier, "notify");
   assert.equal(classifyCaseEdit(base, more).changes[0].rule, "A1");
-  const swap = clone(); swap.tree[0].expect[0].observe.checks = [{ pick: "read.line", predicate: { eq: "这次不是 KM 启动" } }];
+  const swap = clone(); swap.tree[0].expect[0].observe.checks = [{ pick: "read.line", predicate: { eq: "这次不是 访客 启动" } }];
   const j = classifyCaseEdit(base, swap);
   assert.equal(j.tier, "judge"); assert.deepEqual(j.reset, ["E1"]);
-  assert.equal(j.changes[0].before, "读到的 x 有值"); assert.equal(j.changes[0].after, "读到的 line 是「这次不是 KM 启动」", "改前改后写成人能比的话");
+  assert.equal(j.changes[0].before, "读到的 x 有值"); assert.equal(j.changes[0].after, "读到的 line 是「这次不是 访客 启动」", "改前改后写成人能比的话");
   const reword = clone(); reword.tree[0].expect[0].assert = "判定产出 report 动作";
   assert.equal(classifyCaseEdit(base, reword).tier, "scope");
   const off = clone(); off.tree[0].expect[0].claims_off = [{ word: "上报", why: "w" }];
@@ -74,7 +74,7 @@ test("自动批准：加判据 / 换观测 → 直接通过；删判据 → 判�
   const now = swap.tree[0].expect[0];
   assert.ok(judgedByCurrent({ status: "pass", observed: { spec: judgeSpec(now) } }, now));
   assert.ok(!judgedByCurrent({ status: "pass", observed: { spec: judgeSpec(base.tree[0].expect[0]) } }, now));
-  assert.ok(judgedByCurrent({ status: "pass", actual: "[observe] 成立；read.line = [\"这次不是 KM 启动\"]", observed: { at: "t" } }, now));
+  assert.ok(judgedByCurrent({ status: "pass", actual: "[observe] 成立；read.line = [\"这次不是 访客 启动\"]", observed: { at: "t" } }, now));
   assert.ok(!judgedByCurrent({ status: "pass", actual: "[observe] 成立；read.x = [\"1\"]", observed: { at: "t" } }, now));
   assert.ok(!judgedByCurrent({ status: "pass", actual: "看到了" }, now));
 });
@@ -90,7 +90,7 @@ test("自动批准（命令行）：批准后改判法不找 owner —— 先记
   const cf = join(dir, "cases", "c1.case.json");
   writeFileSync(cf, JSON.stringify({ case: "c1", title: "首页问候语", platform: "web", classifications: { carrier: ["page"] },
     tree: [{ op: "打开首页", tags: { carrier: "page" }, shows: ["你好"], expect: [{ id: "E1", assert: "页面顶部显示「你好」", judge: "human", human_why: "人看" }] }] }));
-  ok(dir, "plan", "new", "D1", "--title", "首页问候", "--platform", "web");
+  ok(dir, "plan", "new", "D1", "--no-code", "--why", "夹具：没有代码改动", "--title", "首页问候", "--platform", "web");
   ok(dir, "plan", "add-case", "D1", "--surface", "S1", "--change", "首页加了问候语", "--reuse", "c1", "--risk", "看不到问候", "--uncovered", "其他页");
   ok(dir, "plan", "approve", "D1", "--by", "owner", "--quote", "可以");
 
@@ -122,4 +122,13 @@ test("自动批准（命令行）：批准后改判法不找 owner —— 先记
   const html = readFileSync(out, "utf8"), page = html.slice(html.indexOf("<section class=\"panel\" data-k=\"D1\""));
   assert.match(page, /现在没有要你做的事/);
   assert.match(page, /批准后的改动（按自动批准标准通过，不用你再批）[\s\S]*E1 的旧结论已作废[\s\S]*A2 判法改了[^<]*：通过 1 次/);
+});
+
+test('用例级豁免改了算验的范围变了（A3），不是「说明文字改了」', () => {
+  const base = { case: 'x', tree: [{ op: '点「A」', expect: [{ id: 'E1', assert: '看到 A' }] }] };
+  const waived = { ...base, quality_waive: [{ rule: 'Q32', why: 'w', by: 'owner', quote: 'q' }] };
+  const r = classifyCaseEdit(base, waived);
+  assert.equal(r.tier, 'scope');
+  assert.equal(r.changes[0].rule, 'A3');
+  assert.match(r.changes[0].what, /豁免的检查改了：无 → Q32/);
 });

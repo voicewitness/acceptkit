@@ -134,3 +134,72 @@ test('clarify --add-node 加一步（新 nid），换观测操作时同一个操
   assert.equal(ak('clarify', 'c', '--expect', 'E1', '--observe-op', 'read-x', '--checks', '[{"pick":"read.x","predicate":{"eq":"成功"}}]').status, 0);
   assert.ok(JSON.parse(readFileSync(join(dir, 'cases', 'c.case.json'), 'utf8')).tree[0].expect[0].observe.guards, '同一个观测操作，前提不丢');
 });
+
+test('clarify --mock / --real-twin / --waive / --danger：手写字段范围、真实对照、owner 原话豁免、危险标记都能写回，改 --input 不丢 mocks', () => {
+  const { dir, ak } = project();
+  const read = () => JSON.parse(readFileSync(join(dir, 'cases', 'c.case.json'), 'utf8'));
+  assert.equal(ak('clarify', 'c', '--node', 'n1', '--input', 'injected', '--why', '真实操作造不出这条事件').status, 0);
+  assert.match(ak('clarify', 'c', '--node', 'n1', '--mock', 'is_register', '--scope', 'nope', '--why', '取值照宿主写法').stderr, /--scope 只能是/);
+  assert.equal(ak('clarify', 'c', '--node', 'n1', '--mock', 'is_register', '--mock', 'platform', '--scope', 'call-site', '--why', '取值照宿主写法（文件:行）').status, 0);
+  assert.match(ak('clarify', 'c', '--node', 'n1', '--real-twin', 'E9').stderr, /不在这条用例里/);
+  assert.equal(ak('clarify', 'c', '--node', 'n1', '--input', 'injected', '--why', '真实操作造不出这条事件，改了说法').status, 0);
+  assert.deepEqual(read().tree[0].input.mocks.map(m => m.field), ['is_register', 'platform'], '改 --input 不丢 mocks');
+  assert.match(ak('clarify', 'c', '--waive', 'Q32', '--why', '真实场景造不出').stderr, /owner 原话/);
+  assert.equal(ak('clarify', 'c', '--waive', 'Q32', '--why', '真实场景造不出', '--by', 'owner', '--quote', '不需要真的走业务的场景').status, 0);
+  assert.deepEqual(read().quality_waive, [{ rule: 'Q32', why: '真实场景造不出', by: 'owner', quote: '不需要真的走业务的场景' }]);
+  assert.match(ak('clarify', 'c', '--node', 'n1', '--danger', 'publish').stderr, /--confirm/);
+  assert.equal(ak('clarify', 'c', '--node', 'n1', '--danger', 'publish', '--confirm', '执行者自己：只发给自己可见').status, 0);
+  assert.deepEqual(read().tree[0].danger, { kind: 'publish', confirm: '执行者自己：只发给自己可见' });
+});
+
+test('clarify --node --clear-params：换了操作后去掉旧参数，和 --param 二选一', () => {
+  const { dir, ak } = project();
+  const read = () => JSON.parse(readFileSync(join(dir, 'cases', 'c.case.json'), 'utf8'));
+  const c = read(); c.tree[0].params = { old: '1' }; writeFileSync(join(dir, 'cases', 'c.case.json'), JSON.stringify(c));
+  assert.match(ak('clarify', 'c', '--node', 'n1', '--clear-params', '--param', 'a=1').stderr, /二选一/);
+  assert.equal(ak('clarify', 'c', '--node', 'n1', '--clear-params').status, 0);
+  assert.equal(read().tree[0].params, undefined);
+});
+
+test('评审事实：人工确认的前置带上理由，盲审员才判得了「前置可建立」', async () => {
+  const { caseCard } = await import('../core/case-review.mjs');
+  const c = { case: 'c', preconditions: [{ text: '账号已登记', manual: { why: '用 account get 逐项取一次' } }], tree: [{ op: '点「A」', expect: [{ id: 'E1', assert: 'a', judge: 'human' }] }] };
+  const cd = caseCard(c, { ops: {}, platform: 'ios' });
+  assert.ok(cd.facts.some(f => f.type === 'precondition' && /人工确认：用 account get 逐项取一次/.test(f.text)));
+});
+
+test('考题：用例单独打包（要评用例级项）时放进陪衬用例，不混进被评的那条', async () => {
+  const { dir, ak } = project();
+  writeFileSync(join(dir, 'cases', 'd.case.json'), JSON.stringify({ case: 'd', title: '陪衬', platform: 'android', input: 'real', tree: [{ op: '打开「首页」', expect: [] }] }));
+  const pack = ak('assess', '--pack', '--case', 'c', '--json').json;
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(join(dir, '.acceptkit', 'acceptkit.db'));
+  const row = db.prepare('SELECT canaries, cases FROM review_cards WHERE id = ?').get(pack.card); db.close();
+  const can = new Set(JSON.parse(row.canaries).map(x => x.key));
+  const c = pack.cases.find(x => x.case === 'c'), d = pack.cases.find(x => x.case === 'd');
+  assert.ok(c.items.some(i => i.at === 'case'), '被评用例的用例级项照常在包里');
+  assert.ok(!c.items.some(i => can.has(i.key)), '考题不在被评用例里');
+  assert.ok(d && d.items.length && d.items.every(i => can.has(i.key)), '陪衬用例只带考题');
+  assert.deepEqual(JSON.parse(row.cases), ['c'], '陪衬用例不算这次评的用例');
+});
+
+test('R1：改动面登记了不验的部分，进包成事实；不改 R1 指纹（不让存量评审成批过期）', async () => {
+  const { caseCard } = await import('../core/case-review.mjs');
+  const c = { case: 'c', title: 't', platform: 'ios', tree: [{ op: '冷启动', expect: [{ id: 'L1', assert: '取到值', role: 'claim' }] }] };
+  const fact = cd => cd.facts.find(f => f.type === 'surface_uncovered');
+  const r1 = cd => cd.items.find(i => i.dim === 'R1').fp;
+  const a = caseCard(c, { ops: {}, platform: 'ios', surfaces: [{ id: 'S3', change: '表里加两行' }] });
+  const b = caseCard(c, { ops: {}, platform: 'ios', surfaces: [{ id: 'S3', change: '表里加两行', uncovered: '第二行端上测不出，交 F1' }] });
+  assert.equal(fact(a), undefined); assert.match(fact(b).text, /第二行端上测不出，交 F1/);
+  assert.equal(r1(a), r1(b), '指纹不变：要重评就重新打包');
+  assert.equal(r1(a), r1(caseCard(c, { ops: {}, platform: 'ios', surfaces: [{ id: 'S3', change: '表里加两行', uncovered: '' }] })), '没登记的老评审不过期');
+});
+
+test('R1 复述：登记了不验部分才认 "uncovered"', async () => {
+  const { checkExtract, caseCard } = await import('../core/case-review.mjs');
+  const c = { case: 'c', title: 't', platform: 'ios', tree: [{ op: '冷启动', expect: [{ id: 'L1', assert: '取到值', role: 'claim' }] }] };
+  const it = caseCard(c, { ops: {}, platform: 'ios' }).items.find(i => i.dim === 'R1');
+  const x = { map: [{ surface: 'S3', expect: 'L1' }, { surface: 'S3 第二行', expect: 'uncovered' }] };
+  assert.equal(checkExtract(it, x, c, { surfaces: [{ id: 'S3', change: 'c', uncovered: '第二行端上测不出，交 F1' }] }), null);
+  assert.match(checkExtract(it, x, c, { surfaces: [{ id: 'S3', change: 'c', uncovered: '无' }] }), /没登记不验的部分/);
+});

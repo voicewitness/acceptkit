@@ -2,7 +2,7 @@
 // 被改动的那张卡片，批量命令一项一个结果，整条拒收是 {"refused"} 且退出码非 0；长内容用 read 分页取。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -171,6 +171,10 @@ test('看板上答阻塞：/decide 收 ack，不要求 finding 编号，答复�
     const j = await r.json();
     assert.equal(r.status, 200, JSON.stringify(j));
     assert.match(ak(dir, 'blockers', 'D1').stdout, /--选 等恢复再测/, '以 -- 开头的原话原样落到阻塞项上');
+    // 批准被工具拒：原因是执行者的活，不给 owner 看；页面只说撤下了，原因进点击留底
+    const ap = await post({ action: 'approve', demand: 'D9' }, { cookie }), aj = await ap.json();
+    assert.equal(ap.status, 409); assert.equal(aj.held, true); assert.doesNotMatch(aj.error, /acceptkit|D9|评审单不能批/);
+    assert.match(readFileSync(join(dir, 'state', 'decide-log.jsonl'), 'utf8'), /"action":"approve"[\s\S]*"ok":false/);
   } finally { server.close(); }
 });
 
@@ -225,4 +229,13 @@ test('看板首屏只给面板空壳，切到哪一面才渲染哪一面；没�
     assert.equal(typeof j.ev, 'object');
     assert.equal((await fetch(`${url}/p/${id}/panel?k=nope`)).status, 404);
   } finally { server.close(); }
+});
+
+test('提问闸拒收时教执行者加 --not-mine：每个走提问闸的命令都得认这个参数', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { COMMANDS } = await import('../core/protocol.mjs');
+  const calls = (readFileSync(new URL('../core/engine.mjs', import.meta.url), 'utf8').match(/AG\.askCheck\(/g) || []).length;
+  const accept = COMMANDS.filter(c => c.input_schema?.properties?.['not-mine'] && /--not-mine/.test(c.argv)).map(c => c.name);
+  assert.ok(calls >= 3);
+  assert.equal(accept.length, calls, `走提问闸 ${calls} 处，认 --not-mine 的命令：${accept.join('、')}`);
 });

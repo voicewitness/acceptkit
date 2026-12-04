@@ -20,6 +20,8 @@ import { RUNTIME_PLATFORMS } from './platform.mjs';
 import { HOST_ID } from './hosts.mjs';
 import { INPUTS } from './input-source.mjs';
 import { LAYERS } from './claims.mjs';
+import { loadAccounts, findAccount } from './accounts.mjs';
+import { hostPackRoots } from './project.mjs';
 
 export const opsPath = root => join(root, 'ops', 'registry.json');
 export const STATE_LABEL = { guess: '推测', confirmed: '已确认', verified: '已验证' };
@@ -41,13 +43,58 @@ const OP_KEYS = new Set(['title', 'why', 'kind', 'observes', 'input', 'human', '
 export const READS = ['per-event', 'startup-state', 'config', 'artifact'];
 const badLayers = v => [].concat(v ?? []).filter(l => !LAYERS[l]);
 
+/** 仅读取当前目录自己的 ops/registry.json（写口必须用它，绝不把 L1 宿主包操作回写进 L2 项目文件） */
 export function loadRegistry(root) {
   const f = opsPath(root);
   if (!existsSync(f)) return { _why: '', ops: {} };
   const doc = JSON.parse(readFileSync(f, 'utf8'));
   return { ...doc, ops: doc.ops || {} };
 }
-export const loadOps = root => loadRegistry(root).ops;
+
+/** 分层合并操作库：L1 宿主知识包先载入，L2 项目同名操作/同平台配方覆盖上游；返回 { ops, sources } */
+export function loadOpsScoped(root, { ownOnly = false } = {}) {
+  const ops = {}, sources = new Map();
+  if (!ownOnly) {
+    for (const hp of hostPackRoots(root)) {
+      for (const [id, o] of Object.entries(loadRegistry(hp.root).ops)) {
+        const prev = ops[id];
+        ops[id] = prev ? { ...prev, ...o, platforms: { ...(prev.platforms || {}), ...(o.platforms || {}) } } : { ...o, platforms: { ...(o.platforms || {}) } };
+        sources.set(id, `host:${hp.id}`);
+      }
+    }
+  }
+  for (const [id, o] of Object.entries(loadRegistry(root).ops)) {
+    const prev = ops[id];
+    ops[id] = prev ? { ...prev, ...o, platforms: { ...(prev.platforms || {}), ...(o.platforms || {}) } } : o;
+    sources.set(id, 'project');
+  }
+  return { ops, sources };
+}
+
+export const loadOps = (root, opts) => loadOpsScoped(root, opts).ops;
+export const opSources = root => loadOpsScoped(root).sources;
+
+/** 把 L2 项目的某条通用操作（或指定平台配方）沉淀到 L1 宿主知识包 */
+export function promoteOp(root, opId, targetRoot, { platform = null, overwrite = false } = {}) {
+  const own = loadRegistry(root).ops[opId];
+  if (!own) throw new Error(`项目操作库里没有 ${opId}（只能沉淀项目自身登记的操作）`);
+  const tDoc = loadRegistry(targetRoot);
+  const existing = tDoc.ops[opId];
+  let incoming;
+  if (platform) {
+    const rec = (own.platforms || {})[platform];
+    if (!rec) throw new Error(`${opId} 没有平台配方 ${platform}（有：${Object.keys(own.platforms || {}).join(' / ') || '无'}）`);
+    if (existing?.platforms?.[platform] && !overwrite) throw new Error(`宿主包里已有 ${opId} [${platform}]，确认覆盖请加 --force`);
+    incoming = { ...(existing || own), platforms: { ...(existing?.platforms || {}), [platform]: rec } };
+  } else {
+    if (existing && !overwrite) throw new Error(`宿主包里已有 ${opId}，确认覆盖请加 --force`);
+    incoming = { ...own, platforms: { ...(existing?.platforms || {}), ...(own.platforms || {}) } };
+  }
+  tDoc.ops[opId] = incoming;
+  mkdirSync(join(targetRoot, 'ops'), { recursive: true });
+  writeFileSync(opsPath(targetRoot), JSON.stringify(tDoc, null, 2) + '\n');
+  return { id: opId, platform: platform || 'all', path: opsPath(targetRoot) };
+}
 
 /** 配方键 ↔ { platform, host } */
 export const parseKey = k => { const i = k.indexOf('@'); return i < 0 ? { platform: k, host: null } : { platform: k.slice(0, i), host: k.slice(i + 1) }; };
@@ -59,6 +106,23 @@ export function recipeFor(o, platform, host) {
   const own = host && ps[recipeKey(platform, host)];
   if (own) return { key: recipeKey(platform, host), recipe: own };
   return ps[platform] ? { key: platform, recipe: ps[platform] } : null;
+}
+/**
+ * 这个观测在本机读一份运行目录里的文件、命令里不连设备：读到的是别的步骤（典型：注入工具）写下的回执，不是从被测端读的。
+ * 实测：一条链路用例的判定读注入脚本落盘的「引擎当场返回的动作」，评审单上还把它列成要人执行的操作步骤；文件每注入一次被覆盖一次
+ */
+export function readsHostFile(o, platform, host, params = {}) {
+  const r = recipeFor(o, platform, host)?.recipe; if (!r || r.exec !== 'shell') return null;
+  const cmds = (r.steps || []).map(x => String(x.cmd || '')).join('\n').replace(/\{param\.(\w+)\}/g, (m, k) => params[k] != null ? String(params[k]) : m);
+  if (!/\{outdir\}|\bevidence\//.test(cmds) || /\{(udid|serial|port|device|addr|sim)\}|--(udid|serial|port|device)\b/.test(cmds)) return null;
+  const files = [...cmds.matchAll(/(?:\{outdir\}\/|evidence\/(?:[\w-]+\/)*)([\w.{}-]+\.\w+)/g)].map(m => m[1]);
+  return files.length ? files : null;
+}
+/** 这个操作的命令往运行目录里写了哪些文件名 */
+export function writesFiles(o, platform, host) {
+  const r = recipeFor(o, platform, host)?.recipe; if (!r) return [];
+  const cmds = (r.steps || []).map(x => String(x.cmd || '')).join('\n');
+  return [...cmds.matchAll(/(?:\{outdir\}\/|evidence\/(?:[\w-]+\/)*)([\w.{}-]+\.\w+)/g)].map(m => m[1]);
 }
 /** 该平台上至少有一个宿主做得了（评审单按平台粗看缺口时用） */
 export const doableOn = (o, platform) => Object.entries(o?.platforms || {}).some(([k, r]) => parseKey(k).platform === platform && !r.absent);
@@ -99,7 +163,24 @@ export function opProblems(id, o, hosts = null) {
   }
   return out;
 }
-export const registryProblems = (root, hosts = null) => Object.entries(loadOps(root)).flatMap(([id, o]) => opProblems(id, o, hosts));
+// 配方里写的「acceptkit account get <账号> <字段>」，账号和字段要在账号库里真有。
+// 写错了不会当场报错：执行时取到的是空值，被填进登录框，看起来像账号密码错了。
+// 实测：配方里写的是 tester，账号库里登记的叫 tester2，取了个空。这里只比账号 id 和字段名，不读值。
+const ACCOUNT_REF = /account\s+get\s+([\w-]+)(?:\s+([a-z_]\w*))?/g;
+export function accountRefProblems(id, o, accounts) {
+  const out = [], seen = new Set();
+  for (const [pl, r] of Object.entries(o.platforms || {})) for (const m of JSON.stringify(r).matchAll(ACCOUNT_REF)) {
+    if (seen.has(pl + m[1] + (m[2] || '')) || !seen.add(pl + m[1] + (m[2] || ''))) continue;
+    const a = findAccount(accounts, m[1]);   // 写组名也认（取组里编号最小的），和 account get 同口径
+    if (!a) out.push({ id, platform: pl, level: 'block', msg: `配方引用账号 ${m[1]}，账号库里没有（有：${accounts.map(x => x.id).join(' / ') || '无'}；acceptkit account list）` });
+    else if (m[2] && !(m[2] in a)) out.push({ id, platform: pl, level: 'block', msg: `配方取账号 ${m[1]} 的字段 ${m[2]}，这个账号没有该字段（acceptkit account list 看字段名）` });
+  }
+  return out;
+}
+export const registryProblems = (root, hosts = null) => {
+  let accounts = null; try { accounts = loadAccounts(root); } catch {}
+  return Object.entries(loadOps(root)).flatMap(([id, o]) => [...opProblems(id, o, hosts), ...(accounts?.length ? accountRefProblems(id, o, accounts) : [])]);
+};
 
 const keyFlags = key => { const k = parseKey(key); return `--platform ${k.platform}${k.host ? ` --host ${k.host}` : ''}`; };
 
@@ -129,7 +210,13 @@ function save(root, doc) {
 export function writeOp(root, id, { title, why, kind, observes, input, reads, human, clearHuman = false, platform, recipe = {}, replace = false, absent, hosts = null }) {
   const doc = loadRegistry(root);
   const cur = doc.ops[id];
-  const o = cur ? structuredClone(cur) : { title: '', why: '', platforms: {} };
+  // 若本层没有但 L1 宿主知识包里已有同名操作：继承元信息（title/why/kind 等），只在本层写入覆盖的平台配方，不把 L1 别的平台拷进来
+  const inherited = cur ? null : loadOps(root)[id];
+  const o = cur
+    ? structuredClone(cur)
+    : inherited
+      ? { title: inherited.title || '', why: inherited.why || '', ...(inherited.kind ? { kind: inherited.kind } : {}), ...(inherited.observes ? { observes: inherited.observes } : {}), ...(inherited.input ? { input: inherited.input } : {}), ...(inherited.reads ? { reads: inherited.reads } : {}), platforms: {} }
+      : { title: '', why: '', platforms: {} };
   if (title) o.title = title;
   if (why) o.why = why;
   if (kind) o.kind = kind;

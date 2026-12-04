@@ -24,7 +24,7 @@ test('libraries：挂两份库，各出一栏；证据字段按 labels 显示，
   const r = spawnSync(process.execPath, [join(ROOT, 'core', 'dashboard.mjs'), out], { cwd: dir, encoding: 'utf8', env });
   assert.equal(r.status, 0, r.stderr);
   const html = readFileSync(out, 'utf8');
-  assert.match(html, /data-k="lib-smoke"[\s\S]*冒烟库[\s\S]*1\/2 常备用例/);
+  assert.match(html, /data-k="lib-smoke" title="常备用例"><b>冒烟库<\/b><span class="cnt ">1\/2<\/span>/);
   assert.match(html, /data-k="lib-perf"[\s\S]*性能库/);
   assert.match(html, /状态码/, 'labels 给的显示名');
   assert.match(html, />request</, '没给 label 的字段用字段名');

@@ -14,6 +14,7 @@
 //        —— 结果性证据由机制产出，而不是人拿一段输出去「解释」成 pass
 //     D. 装置故障：上面三件全在「证据 ↔ 断言」这一个轴上，抓不到**取证手段自己坏了**（见 D 节）
 import { readFileSync, existsSync, statSync, readdirSync } from 'node:fs';
+import { readJSONCached } from './json-cache.mjs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { BLANK_HINT } from './shot-check.mjs';
@@ -749,7 +750,7 @@ export function appShotsIn(dir) {
     const f = join(d, e.name);
     if (e.isDirectory()) walk(f);
     else if (/\.(png|jpe?g)\.json$/i.test(e.name) || /^app-\d+-.*\.json$/.test(e.name)) {
-      try { const m = JSON.parse(readFileSync(f, 'utf8')); if (APP_SHOT_KINDS.has(m.kind)) out.push(m); } catch { /* 不是 sidecar */ }
+      const m = readJSONCached(f); if (m && APP_SHOT_KINDS.has(m.kind)) out.push(m);
     } } };
   try { walk(dir); } catch { /* 目录还没有 */ }
   return out;

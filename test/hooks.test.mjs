@@ -1,7 +1,7 @@
 // 宿主钩子：要验收就走 acceptkit（core/hooks.mjs）。用临时项目回放宿主发来的 JSON，看各家拿到的回话。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -110,7 +110,7 @@ test('H3 / H4：绑定了验收的会话没做完不让停，做完解绑；没�
   const stop = (session = 'sess-1') => hook('H3', { hook_event_name: 'Stop', session_id: session, cwd: '/tmp', stop_hook_active: false });
   assert.equal(stop(), null, '没绑定：放行');
   assert.match(hook('H4', { hook_event_name: 'UserPromptSubmit', prompt: '帮我验收一下首页', session_id: 'sess-1', cwd: '/tmp' }).hookSpecificOutput.additionalContext, /acceptkit loop start/);
-  assert.equal(ak(['plan', 'new', 'D1', '--title', '首页问候', '--platform', 'web']).status, 0);
+  assert.equal(ak(['plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web']).status, 0);
   assert.match(ak(['loop', 'start', 'D1']).stdout, /这个会话在验收 D1/);
   const r = stop();
   assert.equal(r.decision, 'block');
@@ -121,8 +121,16 @@ test('H3 / H4：绑定了验收的会话没做完不让停，做完解绑；没�
   const plan = JSON.parse(readFileSync(p, 'utf8'));
   assert.equal(ak(['plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加问候', '--reuse', 'c1', '--risk', '看不到', '--uncovered', '其他页']).status, 0);
   const once = stop();
-  assert.equal(once.decision, 'block'); assert.match(once.reason, /停下等用户之前[\s\S]*plan finding D1/);
-  assert.equal(stop(), null, '同一批等人的事第二次放行');
+  assert.equal(once.decision, 'block'); assert.match(once.reason, /停下等用户之前[\s\S]*plan finding D1[\s\S]*acceptkit wait D1/);
+  // 已经有 wait 在等看板答复：放行
+  const pidf = join(dir, '.acceptkit', 'wait-D1.pid');
+  writeFileSync(pidf, String(process.pid));
+  assert.equal(stop(), null, '有 wait 在等：放行');
+  // 没起 wait：再拦一次要它起（owner 在看板上答完才有人接着做）；同一批只拦这一次
+  unlinkSync(pidf);
+  const nudge = stop();
+  assert.equal(nudge.decision, 'block'); assert.match(nudge.reason, /acceptkit wait D1 --json/);
+  assert.equal(stop(), null, '同一批等人的事第三次放行');
   void plan;
   assert.equal(ak(['loop', 'stop']).status, 0);
   assert.equal(stop(), null, '解绑后放行');
@@ -170,7 +178,7 @@ test('H1 触发条件包含 --serial 这类参数：别的工具带着验收设�
 
 test('loop stop：还有能做的事就要写理由；理由和剩下的件数记下来，看板摆给 owner', async () => {
   const { dir, ak, hook } = setup();
-  assert.equal(ak(['plan', 'new', 'D1', '--title', '首页问候', '--platform', 'web']).status, 0);
+  assert.equal(ak(['plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web']).status, 0);
   assert.equal(ak(['loop', 'start', 'D1']).status, 0);
   const bare = ak(['loop', 'stop']);
   assert.notEqual(bare.status, 0);
@@ -207,4 +215,21 @@ test('设备号先赋给变量再用：代进去认出是哪台；simctl 认不�
   const r = hook('H1', bash(`U=${U}; P=$(xcrun simctl get_app_container $U com.example.app.ep 2>&1); echo "$P"`));
   assert.equal(r.hookSpecificOutput.permissionDecision, 'deny');
   assert.match(r.hookSpecificOutput.permissionDecisionReason, new RegExp(U));
+});
+
+test('H1：xcodebuild test 指向验收设备要拦（它会自己把模拟器起起来）；指向别的模拟器、只编译不跑测试放行；本会话占着放行', () => {
+  const { dir, hook } = setup();
+  const U = ['0A1B2C3D', '0000', '4000', '8000', '00000000CCCC'].join('-');
+  const cfg = JSON.parse(readFileSync(join(dir, 'acceptkit.project.json'), 'utf8')); cfg.gate.allow.push({ value: U, kind: 'device' });
+  writeFileSync(join(dir, 'acceptkit.project.json'), JSON.stringify(cfg));
+  const r = hook('H1', bash(`cd Example && xcodebuild test -workspace X.xcworkspace -scheme X -destination 'platform=iOS Simulator,id=${U}'`));
+  assert.equal(r?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(r.hookSpecificOutput.permissionDecisionReason, /xcodebuild test 会自己把 .* 起起来.*单测别用验收设备/);
+  assert.match(r.hookSpecificOutput.permissionDecisionReason, /别把被拦的命令交给用户|device acquire/);
+  const other = ['0A1B2C3D', '0000', '4000', '8000', '00000000DDDD'].join('-');
+  assert.equal(hook('H1', bash(`xcodebuild test -scheme X -destination 'platform=iOS Simulator,id=${other}'`)), null, '别的模拟器放行');
+  assert.equal(hook('H1', bash(`xcodebuild build -scheme X -destination 'platform=iOS Simulator,id=${U}'`)), null, '只编译放行');
+  const now = new Date().toISOString();
+  saveLeases(dir, { [U]: { run: 'R1', holder: 'x', platform: 'ios', since: now, heartbeat: now, session: 'sess-1' } });
+  assert.equal(hook('H1', bash(`xcodebuild test -scheme X -destination id=${U}`)), null, '本会话占着放行');
 });

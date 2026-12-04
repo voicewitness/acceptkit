@@ -98,6 +98,8 @@ export function inputShapeProblems(x, ids, where = 'input') {
     if (!m?.field) out.push(`${where}.mocks 每项要写 field（mock 了哪个字段）`);
     else if (!MOCK_SCOPES.includes(m.scope)) out.push(`${where}.mocks「${m.field}」的 scope 只能是 global（全局信号）/ call-site（调用点上的字段）/ tool（操作自己的参数，不进被测系统的输入）`);
   }
+  // 不是真实触发，就要说清为什么不能真实触发：盲审一批用例 20 多处都扣在这一点上，是机器能先拦的事实（有没有写）
+  if ((d.from === 'injected' || d.from === 'mock-global') && String(d.why || '').trim().length < 8) out.push(`${where} 声明了 ${d.from}，没写 why：为什么不能用真实操作触发（真实手势排不出 / 代价是什么）`);
   if (d.real_twin && ids && !ids.has(d.real_twin)) out.push(`${where}.real_twin 指向的 ${d.real_twin} 不在这条用例里`);
   return out;
 }
