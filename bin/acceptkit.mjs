@@ -2,6 +2,7 @@
 // acceptkit CLI 入口。冷启动、知识、索引这类命令在这里；用例 / 运行 / 证据 / 评审单等交给引擎（core/engine.mjs）。
 import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, chmodSync, statSync } from 'node:fs';
 import { join, resolve, basename } from 'node:path';
+import { homedir } from 'node:os';
 import { spawnSync, spawn } from 'node:child_process';
 import { REPO_ROOT, CONFIG_NAME, USER_CONFIG, resolveProjectRoot, readConfig, readUserConfig, loadProject } from '../core/project.mjs';
 import { loadOps } from '../core/ops.mjs';
@@ -12,6 +13,15 @@ const argv = process.argv;
 if (argv[2] === '--project') argv.push(...argv.splice(2, 2));
 const cmd = argv[2];
 const sub = argv[3];
+// <命令> --help / -h：打印清单里这个命令的用法，不需要在项目里。12-07 跑分实测：record --help 被当成未知参数拒收，用法只在报错里
+if (cmd && argv.slice(3).some(a => a === '--help' || a === '-h')) {
+  const { COMMANDS, argvParts } = await import('../core/protocol.mjs');
+  const defs = COMMANDS.filter(d => { const w = argvParts(d).words; return w[0] === cmd && (w.length === 1 || !sub || sub.startsWith('-') || w[1] === sub); });
+  if (defs.length) {
+    for (const d of defs) console.log(`${d.argv}\n  ${d.description}\n`);
+    process.exit(0);
+  }
+}
 const flags = (from) => {
   const pos = [], opt = {};
   for (let i = from; i < argv.length; i++) {
@@ -789,7 +799,7 @@ async function login({ pos, opt }) {
   if (opt.run) {
     const run = String(opt.run), rp = join(P.root, 'runs', run, 'result.json');
     if (!existsSync(rp)) die(`没有运行 ${run}`);
-    call(['open', '--port', port, '--profile', profile, ...(pref ? ['--pref', pref] : [])]);
+    call(['open', '--port', port, '--profile', profile, ...(pref ? ['--pref', pref] : []), ...(opt.headless ? ['--headless', '1'] : [])]);
     const res = JSON.parse(readFileSync(rp, 'utf8'));
     const cur = res.browser && String(res.browser.port) === port ? res.browser.target : null;
     const t = call(['tab', '--port', port, ...(cur ? ['--target', cur] : []), '--url', url]);
@@ -797,7 +807,7 @@ async function login({ pos, opt }) {
     console.log(`✓ 运行 ${run} 的标签页（${t.target.slice(0, 8)}…，端口 ${port}）已打开 ${url}${t.fresh ? '（新开的）' : ''}\n  这个运行的 observe / shot 只在这个标签页上做；别的运行的标签页不会被截进来。`);
     return;
   }
-  call(['open', '--port', port, '--profile', profile, '--url', url, ...(pref ? ['--pref', pref] : [])]);
+  call(['open', '--port', port, '--profile', profile, '--url', url, ...(pref ? ['--pref', pref] : []), ...(opt.headless ? ['--headless', '1'] : [])]);
   console.log(`✓ 独立浏览器实例（端口 ${port}，用户目录 ${profile}）已打开 ${url}\n  需要登录的话在这个窗口里登录一次；登录态留在这个独立用户目录里，不影响你日常用的浏览器。\n  验收时用 acceptkit browser --run <运行> <网址> 在运行自己的标签页里打开。`);
 }
 // 空闲浏览器回收：acceptkit 起的调试 Chrome 超过阈值（缺省 60 分钟，prefs browsers.idle_minutes）没用就关。
@@ -1020,6 +1030,7 @@ const HELP = `acceptkit ${VERSION} — 本机验收 Agent 工具箱（不调用�
   consult <运行> --expect E [--json]   拿不出证据时：按判据面给常见取证入口、要问清的业务问题、通识问题、问 owner 的草稿
   context <运行> --node nN [--json]     做这一步之前取经验：做法、shows、danger、相关知识、遮蔽层、以往失败 / 驳回、截图做法
   read <资源> [--offset N] [--limit M] [--json]   卡片 read 指针指向的长内容，分页读
+  archive export <需求> [--after <rev>] --json   数据包：评审单 + 它点名的用例（原文 + 展示层），给对接方同步；内容变了版本才加一
   device acquire --run R [--json]       选设备并占上（复用 → 启动）；核对不对就 device reject <身份> --run R --why "…"
   plan · new · validate · run · record · observe · review · reviewq · report · bug · history · regress · round
   shot · device · gate · blockers · cases · demands · dup · probe · steps · coverage
@@ -1093,7 +1104,8 @@ const own = {
       'devices.idle_minutes': '设备空闲多少分钟算没人用、被回收关机（缺省 60）',
       'browsers.idle_minutes': 'acceptkit 起的调试浏览器空闲多少分钟就关掉（缺省 60；只关窗口，登录态留着）',
       'browsers.profile_dir': '调试浏览器的用户目录放哪（登录态在里面）：模板，{port} 换成端口，例 ~/.local/share/my-chrome-{port}。不设就放项目的 .acceptkit/browser-<端口>；不能放 /tmp（重启就清空）',
-      'devices.reinstall': '装包时什么情况要先卸载、什么情况覆盖安装就行（你的判断，原话）。过装包 / 卸载的闸时 acceptkit 会把它带出来' };
+      'devices.reinstall': '装包时什么情况要先卸载、什么情况覆盖安装就行（你的判断，原话）。过装包 / 卸载的闸时 acceptkit 会把它带出来',
+      'tools.frida': '本机 frida 客户端的路径（常装在不在 PATH 上的 venv 里，例 ~/.local/share/frida-venv/bin/frida；同目录的 python3 要带 frida 模块）。sidecar 按它找，环境变量 ACCEPTKIT_FRIDA 可临时覆盖' };
     const [sub = 'show', key, value] = pos;
     const u = readUserConfig();
     const save = () => { mkdirSync(join(USER_CONFIG, '..'), { recursive: true }); writeFileSync(USER_CONFIG, JSON.stringify(u, null, 2) + '\n'); };
@@ -1108,6 +1120,13 @@ const own = {
     if (sub !== 'set' || !value) { console.error('acceptkit: 用法：acceptkit prefs [show] | set <键> <值> | unset <键>'); process.exitCode = 1; return; }
     if (/idle_minutes$/.test(key) && !/^[1-9]\d*$/.test(value)) { console.error(`acceptkit: ${key} 要一个正整数（分钟）`); process.exitCode = 1; return; }
     if (key === 'devices.display' && !DISPLAY_PREFS[value] && !/^[1-9]\d*$/.test(value)) { console.error(`acceptkit: devices.display 只能是 ${Object.keys(DISPLAY_PREFS).join(' / ')} 或一个数字`); process.exitCode = 1; return; }
+    if (key === 'tools.frida') {
+      const { toolVersion } = await import('../core/sidecar.mjs');
+      const p = value.startsWith('~/') ? join(homedir(), value.slice(2)) : value;
+      const v = toolVersion(p);
+      if (!v) { console.error(`acceptkit: ${p} 跑不出 --version，不是能用的 frida`); process.exitCode = 1; return; }
+      console.log(`  frida ${v}`);
+    }
     ((u.prefs ||= {})[g] ||= {})[k] = value; save();
     if (key !== 'devices.display') { console.log(`✓ ${key} = ${value}`); return; }
     const sc = pickScreen(value);

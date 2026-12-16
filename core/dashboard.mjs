@@ -11,6 +11,7 @@
 //   --asset-base 时截图走 URL（server 按需出图，HTML 只有 KB）；否则内联 data-URI。
 //   评审内部数据：只在本地宿主页面(localhost) 的 iframe 里出，从不外发。
 import { readFileSync, writeFileSync, readdirSync, existsSync, statSync } from 'node:fs';
+import { ORACLE_SAY } from './property-catalog.mjs';
 import { createHash } from 'node:crypto';
 import { consultFor } from './evidence-consult.mjs';
 import { join, dirname, relative } from 'node:path';
@@ -45,7 +46,7 @@ import { loadDemands, allPlans, planCaseSet, demandsReferencing, isDemandActive,
 import { buildPeerIndex, worktreePeersOf } from './demand-identity.mjs';
 import { loadOptimizeState, pairKey } from './optimize.mjs';
 import { imageKind, appShotsIn, reviewItems, setCardMarkers, assertionGaps, GAP_TEXT, viaOf, VIA_LABEL, staticOnlyRun } from './evidence-gate.mjs';
-import { nextCards, caseStages, STAGES } from './next.mjs';
+import { nextCards, caseStages, STAGES, awaitingOwner, findingReady } from './next.mjs';
 import { listLoopBindings, lastLoopStop, latestAssessment, waitAlive, loadLeases } from './store/db.mjs';
 import { readsHostFile } from './ops.mjs';
 import { approvedCases, planDelta, AUTO_RULES, fmtCheck, judgedByCurrent, UNCOVERED_DISPOSITIONS, normalizeUncovered, uncoveredState } from './plan-gate.mjs';
@@ -53,6 +54,11 @@ import { tunePacks } from './timing.mjs';
 import { CARD_KINDS } from './cards.mjs';
 import { findingProblems, FINDING_KINDS, isOwnerFinding } from './finding-quality.mjs';
 import { loadRounds, deriveHistory, demandRecords, resolveState, roundMembers, recordTime, noShotHolders, shotInRound } from './rounds.mjs';
+// 预期值从哪来（断言上 oracle）：owner 看得到每个预期的出处；要他定的单独标出来，批准评审单就是在定它
+const oracleLine = e => { const o = e?.oracle; if (!o?.from) return '';
+  const cite = String(o.cite || '').slice(0, 120), probe = o.probe ? `；去碰：${esc(String(o.probe).slice(0, 40))}` : '';
+  return o.from === 'owner' ? `<div class="warnline mm-act">预期值要你定：${esc(cite)}${probe}</div>`
+    : `<div class="dim mm-act">预期出处：${esc(ORACLE_SAY[o.from] || o.from)}${cite ? ` —「${esc(cite)}」` : ''}${probe}</div>`; };
 const arg = k => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : null; };
 const OUT = process.argv.slice(2).find(a => a.endsWith('.html')) || join(ROOT, 'dashboard.html');
 const ASSET_BASE = arg('--asset-base');
@@ -511,6 +517,7 @@ function renderTree(nodes, results, steps, dir, prefix = 'n', casePlatform = '',
       // 走的是哪条路：界面验证人能直接看图确认；命令行验证带上「为什么界面上看不到」
       const via = viaOf(e), viaTag = via === 'ui' ? `<span class="via ui">${VIA_LABEL.ui}</span>` : `<span class="via cli" title="${esc(e.why_not_ui || '')}">${VIA_LABEL[via]} · ${esc(String(e.why_not_ui || '没写理由').slice(0, 40))}</span>`;
       return `<li class="as-li st-${v.status}">${ICON[v.status] || '·'} <code class="aid">${esc(e.id)}</code> ${esc(e.assert)} ${viaTag} ${bk}` + assertExtras(e) +
+        oracleLine(e) +
         (e.expect_data ? `<div class="exd"><b>预期</b> <code>${esc(e.expect_data)}</code></div>` : '') +
         // 「怎么观测才算 pass/fail」—— observe 是可执行规格（acceptkit observe 照它跑）；只有 machine 文本的如实标出未机判化
         (e.observe ? `<div class="exd"><b>观测</b> <code>${esc(fmtObserve(e.observe))}</code></div>`
@@ -686,7 +693,7 @@ function renderStepView(c, results = {}, dir = null, reviews = null, { evidence 
       ? `<div class="warnline mm-act">证据缺口：${esc(v.gaps.map(g => GAP_TEXT[g] || g).join('；'))}</div>` : '';
     const weakHtml = weak.length ? `<div class="warnline mm-act">精度折损：${esc(weak.join('；'))}</div>` : '';
     return `<div class="mm-box mm-exp mm-${stCls}"><div class="mm-k">预期 <span class="dim">${esc(e.id)}</span></div>`
-      + `<div>${esc(e.assert || '').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')}</div>${e.detail ? `<details class="brief"><summary class="dim">依据</summary><div class="brief-full">${esc(e.detail).replace(/\n/g, '<br>')}</div></details>` : ''}` + howLook(e)
+      + `<div>${esc(e.assert || '').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')}</div>${oracleLine(e)}${e.detail ? `<details class="brief"><summary class="dim">依据</summary><div class="brief-full">${esc(e.detail).replace(/\n/g, '<br>')}</div></details>` : ''}` + howLook(e)
       + `<div class="mm-foot"><span class="mm-st mm-${stCls}">${stLbl}</span>${how ? ` <span class="tb todo">${esc(how)}</span>` : ''}${evidence && ev ? ` <span class="evs">${v.evidence.slice(0, 3).map(x => evChip(x, dir, rvOf(reviews, e.id, x))).join(' ')}${ev > 3 ? ` <span class="dim">+${ev - 3}</span>` : ''}</span>` : ''}`
       + `${gapHtml}${weakHtml}${actHtml}</div></div>`;
   };
@@ -927,11 +934,18 @@ function renderExecBoard(did, plan, runsOf) {
     for (const g of groups.values()) { const k = g.root ? head1(g.root.text) : ''; const m = merged.get(k) || merged.set(k, { root: g.root, bs: [], n: 0 }).get(k); m.n += g.n; m.bs.push(...g.bs); }
     const aiLive = listLoopBindings(ROOT).some(b => b.demand === did && !b.key.startsWith('told:')) || waitAlive(ROOT, did);
     const blkOpt = loadOptimizeState(ROOT).blockers?.[did] || null;
+    // 阻塞项 → 它现在挂在谁的卡片上（一份计算：和「等你处理」读的是同一批卡片）
+    const blkWho = new Map();
+    for (const c of cardsOf(did)) for (const id of [].concat(c.blockers || c.blocker || [])) if (blkWho.get(id) !== 'owner') blkWho.set(id, c.who);
     const rows = [...merged.values()].map(g => {
       if (!g.root) return `<div><b>${g.n} 条</b>没记卡在哪：${aiLive ? '执行者正在补记，不用你做什么' : '当前无 AI 在跑，待执行者恢复后补记'}</div>`;
-      const waitOwner = g.bs.some(b => b.reported && !b.answer);
+      // 谁在推只看 next 的卡片（who，core/next.mjs whoOf），不从阻塞项字段自己推：
+      // 以前拿 b.reported 当「等你拍板」，而执行者自己的能力缺口也会 reported，于是这里写「需要你拍板」、上面写「没有要你做的事」
+      const waitOwner = g.bs.some(b => blkWho.get(b.id) === 'owner');
+      const ownGap = !waitOwner && g.bs.some(b => blkWho.get(b.id) === 'exec' && !b.answer);
       const answered = g.bs.some(b => b.answer);
       const who = waitOwner ? '<b>需要你拍板</b>：已上升到上面「等你处理」里，一次答完'
+        : ownGap ? (aiLive ? '执行者在补，<b>不用你做什么</b>' : '执行者的活，<b>不用你做什么</b>；当前无 AI 在跑，恢复 AI 会话后会接着做')
         : answered ? (aiLive ? '执行者在推，<b>不用你做什么</b>（你已答过让它处理）' : '执行者在推，<b>不用你做什么</b>（你已答过；恢复 AI 会话后会按答复重测）')
         : blkOpt?.status === 'running' ? '⚙ <b>正在后台研判</b>是否需要你拍板…'
         : aiLive ? '执行者正在处理，<b>不用你做什么</b>'
@@ -1601,7 +1615,9 @@ const flowBar = steps => `<div class="flow">${steps.map(([n, [s, d]]) => `<div c
 function roundFlow(dr, i, st, mem) {
   const live = liveOf(dr, i);
   const plan = allPlans(ROOT).find(p => p.demand === dr.did);
-  const waitOwner = (plan?.findings || []).filter(f => findingStatus(f)[1] === 'bad').length;
+  const ownerCards = cardsOf(dr.did).filter(c => c.who === 'owner');
+  const waitOwner = ownerCards.filter(c => c.subject === 'finding').length;
+  const waitApproval = ownerCards.some(c => c.subject === 'plan_approval');
   if (live) return liveFlow(dr, st, live, waitOwner);
   const vals = [...st.values()];
   const todo = vals.filter(v => v.status === 'todo').length;
@@ -1611,10 +1627,10 @@ function roundFlow(dr, i, st, mem) {
   const rvBad = rv.filter(x => x.state !== 'ok' && x.state !== 'pending').length, rvWait = rv.filter(x => x.state === 'pending').length;
   const reported = mem.runs.filter(r => existsSync(join(RUNS, r, 'run.md')) && statSync(join(RUNS, r, 'run.md')).mtimeMs >= statSync(join(RUNS, r, 'result.json')).mtimeMs).length;
   const latest = i === dr.rf.rounds.length - 1;
-  const added = plan && !plan.approved_at ? planDelta(plan).added.length : 0, kept = plan ? approvedCases(plan).size : 0;
+  const added = plan ? planDelta(plan).added.length : 0, kept = plan ? approvedCases(plan).size : 0;
   const steps = [
-    ['用例评审', !latest || !plan ? ['done', plan ? '' : '没有评审单'] : plan.approved_at ? ['done', `v${plan.revision} 已批准（${plan.approved_by}）`]
-      : kept ? ['wait', `v${plan.revision} 新加 ${added} 条等你批准，已批过的 ${kept} 条照常测`] : ['wait', `v${plan.revision} 等你批准`]],
+    ['用例评审', !latest || !plan ? ['done', plan ? '' : '没有评审单'] : !waitApproval ? ['done', plan.approved_at ? `v${plan.revision} 已批准（${plan.approved_by}）` : `v${plan.revision}`]
+      : kept ? ['wait', `v${plan.revision} ${added ? `新加 ${added} 条` : '有改动'}等你批准，已批过的 ${kept} 条照常测`] : ['wait', `v${plan.revision} 等你批准`]],
     ['执行', todo ? ['doing', `还有 ${todo} 条没测上 / 共 ${st.size}`] : ['done', `${st.size} 条都有结论`]],
     ['盲审', !rv.length ? ['doing', '结论都没有挂证据']
       : rvBad || rvWait || rvSelf ? ['doing', [`盲审过 ${rvOk}/${rv.length} 份`, rvSelf && `只有自审 ${rvSelf}`, rvWait && `待审 ${rvWait}`, rvBad && `驳回待补 ${rvBad}`].filter(Boolean).join(' · ')]
@@ -1646,12 +1662,12 @@ function approvalDetail(plan, added, kept) {
       <details><summary>要验的 ${asserts.length} 条断言</summary><ol class="apas">${asserts.map(a => `<li>${esc(clipStr(a, 220))}</li>`).join('')}</ol></details></div>`;
   };
   const form = DECIDE_URL ? `<form class="ap" data-d="${esc(plan.demand)}">
-      <div class="dim">批了：执行者开跑这 ${added.length} 条${kept ? `；退回：执行者照你的意见改评审单再来问你。两种情况已批过的 ${kept} 条都照常测` : '；退回：执行者照你的意见改评审单再来问你'}。</div>
+      <div class="dim">批了：${added.length ? `执行者开跑这 ${added.length} 条` : '按这一版开测'}${kept ? `；退回：执行者照你的意见改评审单再来问你。两种情况已批过的 ${kept} 条都照常测` : '；退回：执行者照你的意见改评审单再来问你'}。</div>
       <textarea name="note" rows="2" placeholder="补一句（批准时可不写；退回必须写：为什么、要怎么改）"></textarea>
-      <button data-a="approve">同意加这 ${added.length} 条</button> <button data-a="return" class="ghost">不同意，退回改</button>
+      <button data-a="approve">${added.length ? `同意加这 ${added.length} 条` : '同意这一版'}</button> <button data-a="return" class="ghost">不同意，退回改</button>
       <span class="dim">以 ${esc(OWNER)} 的身份记下</span> <span class="ap-msg dim"></span></form>`
     : `<div class="dim">在终端：<code>acceptkit plan review ${esc(plan.demand)}</code> 看评审稿</div>`;
-  return `<div class="apbox">${why.length ? `<div class="apwhy"><span class="dim">为什么加</span> ${why.map(esc).join('；')}</div>` : ''}<details class="apd"><summary>看加的是什么、要验哪些、跑它要什么</summary>${added.map(caseBox).join('')}</details>${form}</div>`;
+  return `<div class="apbox">${why.length ? `<div class="apwhy"><span class="dim">${added.length ? '为什么加' : '这一版改了什么'}</span> ${why.map(esc).join('；')}</div>` : ''}${added.length ? `<details class="apd"><summary>看加的是什么、要验哪些、跑它要什么</summary>${added.map(caseBox).join('')}</details>` : ''}${form}</div>`;
 }
 // 给 owner 看的六栏：next.mjs 的阶段只说「工具这边还有什么卡片」，owner 要的是「这条用例现在是什么状态」——
 //   在测 拆成 待开跑 / 正在测（最近 2 小时有动静）：没人在跑的不能说成在测；
@@ -1692,7 +1708,7 @@ const KIND_CN = { attention: '等人回答', owner_answered: '照你的答复做
   case_rereview_due: '用例待跑后复评', case_edit_due: '用例改动待登记', trigger_consult: '非真实触发待查',
   finding_unclear: 'finding 待补写', finding_own: '执行者自修项', blocker_own: '执行者自己的能力缺口',
   blocker_unasked: '阻塞待整理提问', round_stale: '被测代码变了', scope_due: '改动待研究', scope_audit_due: '删段五问待答',
-  scope_chain_due: '调用链待认领', evidence_gap: '证据待补齐', device_needed: '缺设备', step_todo: '步骤待截图',
+  scope_chain_due: '调用链待认领', evidence_gap: '证据待补齐', device_needed: '缺设备', device_wait: '等设备', step_todo: '步骤待截图',
   expect_todo: '断言待判', rejected: '复核驳回待补', review_due: '证据待复核', report_due: '待出报告', observe_upgrade_due: '手记待升机判',
   run_needed: '待开新运行', smoke_needed: '待冒烟', device_changed: '设备变了待核对', smoke_env: '冒烟待查环境',
   smoke_failed: '冒烟没过', shot_missing: '待重测补截图', run_misfiled: '挂错需求', stalled: '运行停滞' };
@@ -1710,6 +1726,7 @@ function blockerForm(did, cs) {
 // 服务端从现算的卡片里取命令。看板不再为每种问题单写一套，新加的种类自动能在这里答
 const ANSWER_TK = { asks: '回答', handover_drop: '确认缩范围' };
 const ANSWER_GROUP = { asks: '个问题等你答', handover_drop: '条旧用例放弃待确认' };
+const DEDICATED_ANSWER = new Set(['plan_approval', 'finding', 'blocker']);
 function answerBlock(did, c, it) {
   const lines = String(it.question || '').split('\n').filter(Boolean);
   const opts = (it.options || []).map((o, i) => `<label class="ako"><input type="radio" name="pick" value="${i}"> <span><b>${esc(o.label)}</b>${o.effect ? ` <span class="dim">${esc(o.effect)}</span>` : ''}</span></label>`).join('');
@@ -1742,25 +1759,12 @@ function liveFlow(dr, st, live, waitOwner) {
     t.noshot && `<span class="t-bad">${t.noshot} 条没有 app 画面佐证</span>`, t.gap && `<span class="t-bad">${t.gap} 条记了通过但证据不全</span>`, t.cant && `<span class="t-bad">${t.cant} 条验不了</span>`,
   ].filter(Boolean).map((x, i) => (i ? ' · ' : '<br>要注意：') + x).join('')}</div>`;
   // ---- 等你：一件一行，就地办完 ----
-  const asks = [];
-  if (n('review')) {
-    const rv = at.get('review');
-    asks.push(`<li><div class="ask-h"><b>同不同意把 ${rv.length} 条用例加进这次验收</b> <span class="dim">· 只挡这 ${rv.length} 条${kept ? `，已同意过的 ${kept} 条照常测` : ''}</span></div>${approvalDetail(plan, rv, kept)}</li>`);
-  }
-  // 阻塞按「问的是同一件事」合并：一条用例里十几条断言卡在同一件事上，问题只问一次，答一次覆盖全部
-  //（问题原文末尾的「（影响 Bxx/Ey，… 提过）」是每条各自的，去掉再比）
-  const bq = cards.filter(c => c.kind === 'attention' && c.subject === 'blocker' && c.question);
-  const groups = blockerGroups(bq);
-  const groupLi = ([q, cs]) => { const cases = [...new Set(cs.map(c => RUN_BY_ID.get(c.run)?.res?.case).filter(Boolean))];
-    const c0 = cs[0];
-    return `<li><div><b>${esc(q)}</b></div>${c0.why ? `<div class="dim">为什么问你：${esc(c0.why)}</div>` : ''}<div class="dim">卡住 ${cases.length} 条用例、${blockerCount(cs)} 条断言：${cases.slice(0, 3).map(c => esc(clipStr(ALL_CASES[c]?.title || c, 40))).join('；')}${cases.length > 3 ? ' 等' : ''}</div>
-      ${c0.recommend ? `<div class="dim">执行者推荐：${esc(c0.recommend)}</div>` : ''}${blockerForm(dr.did, cs)}</li>`; };
+  // 和需求页顶上的「等你处理」是同一份：都由 ownerTodo 从 next 标成 who=owner 的卡片画（L4 一份计算）。
+  // 以前这里另算一遍（评审只认新加的用例、只画阻塞和 finding），会和需求页、执行者手里的卡片对不上
+  const asks = ownerTodo(dr.did).map(x => `<li>${x}</li>`);
   // 还没写成问题的阻塞不摆给你：那是执行者的活（blocker_unasked 卡片），这里只说一声有多少
   const unasked = cards.filter(c => c.kind === 'blocker_unasked');
   const unaskedN = unasked.reduce((n, c) => n + (c.blockers?.length || 1), 0);
-  if (groups.length) asks.push(`<li><div class="ask-h"><b>答 ${groups.length} 个问题</b> <span class="dim">· 卡住了 ${blockerCount(bq)} 条断言；每个只挡它涉及的用例，答了执行者照你的话重测</span></div>
-    <ol class="bq">${groups.slice(0, 5).map(groupLi).join('')}</ol>${groups.length > 5 ? `<details class="apd"><summary>另外 ${groups.length - 5} 个问题</summary><ol class="bq" start="6">${groups.slice(5).map(groupLi).join('')}</ol></details>` : ''}</li>`);
-  if (waitOwner) asks.push(`<li><div class="ask-h"><b>定 ${waitOwner} 条 finding</b> <span class="dim">· 不挡用例往下走，挡这一轮收口</span> <a class="ny-go" href="#run=decide">去裁定 →</a></div></li>`);
   const pending = unasked.length ? `<div class="meta">另有 ${unasked.length} 个阻塞（卡住 ${unaskedN} 条断言）执行者还在写成你能拍板的问题，写好了会出现在这里</div>` : '';
   const you = (asks.length ? `<div class="you"><div class="you-h">等你 · ${asks.length} 件</div><ol>${asks.join('')}</ol></div>` : '<div class="you ok">没有等你的事</div>') + pending;
   // ---- 泳道：默认每格只给数字 + 这一面的进度，点开看用例 ----
@@ -1901,7 +1905,7 @@ const peerIndex = () => (_peerIndex ||= buildPeerIndex(ROOT, { demandsMap: DEMAN
 const __activeDids = new Set([...demandRounds.filter(dr => isActiveDid(dr.did)).slice(0, 2).map(dr => dr.did), ...planOnlyFresh.filter(p => isActiveDid(p.demand)).map(p => p.demand)]);   // 侧栏已按最近活跃排序
 const pendingAll = allPlans(ROOT).flatMap(p =>
   (p.findings || [])
-    .filter(f => findingStatus(f)[1] === 'bad')          // 只有「待 owner 定」这一类
+    .filter(awaitingOwner)          // 只有「待 owner 定」这一类：与 next 的 finding 卡片同一个判断（core/next.mjs）
     .map(f => ({ ...f, demand: p.demand, dtitle: p.title })))
   .sort((a, b) => Number(String(b.id).slice(1)) - Number(String(a.id).slice(1)));
 // 「已被后续 finding 取代 / 已有答案 / 执行者自己的活」由执行者用 plan settle 显式收口（带理由、owner 可推翻），
@@ -1916,8 +1920,8 @@ const settledActive = allPlans(ROOT).filter(p => __activeDids.has(p.demand)).fla
 const askOf = f => String(f.decide || f.what).split('\n')[0];
 // 写得 owner 定不了的（缺性质 / 影响 / 为什么 / 选项，或被 owner 退回）不算「等你定」——那是执行者的待办。
 // 硬摆给 owner = 逼他在看不懂的情况下拍板。
-const readyFindings = pendingFindings.filter(f => !findingProblems(f).length);
-const unclearFindings = pendingFindings.filter(f => findingProblems(f).length);
+const readyFindings = pendingFindings.filter(findingReady);
+const unclearFindings = pendingFindings.filter(f => !findingReady(f));
 const pendingByDemand = [...readyFindings.reduce((m, f) => m.set(f.demand, (m.get(f.demand) || 0) + 1), new Map())];
 const decideBanner = pendingFindings.length
   ? `<div class="needyou"><a class="ny-go" href="#run=decide"><b>等你定 ${readyFindings.length} 条</b></a>`
@@ -1990,15 +1994,21 @@ const navTop = tab('allcases', '用例', cases.length, '全部用例 · 点标�
 const nextMemo = new Map();
 const cardsOf = did => { if (!nextMemo.has(did)) { let cs = []; try { cs = nextCards(ROOT, did) || []; } catch { /* 算不出卡片：当没有 */ } nextMemo.set(did, cs); } return nextMemo.get(did); };
 function ownerTodo(did) {
-  const plan = PLANS.find(p => p.demand === did), cs = cardsOf(did), out = [];
-  if (plan && !cs.some(c => c.kind === 'plan_draft')) {
+  // 只画 next 标成 who=owner 的卡片（whoOf，core/next.mjs）：要不要你做、做哪几件，看板不自己判。
+  // 每张 owner 卡片都必须落成一件；有专门答复区的（批准 / 拍板 / 阻塞）画专门的，其余带答复项的画答复块，
+  // 什么都没有的照卡片原话列出来 —— 绝不出现「next 在等你、看板却说没有要你做的事」。
+  const plan = PLANS.find(p => p.demand === did), cs = cardsOf(did).filter(c => c.who === 'owner'), out = [];
+  const by = sub => cs.filter(c => c.subject === sub);
+  for (const ap of by('plan_approval').slice(0, 1)) {
+    if (!plan) { out.push(plainOwnerItem(ap)); continue; }
     const { added } = planDelta(plan), kept = approvedCases(plan).size;
-    if (!plan.approved_at && added.length) out.push(`<span class="tk">批准</span><b>同不同意把 ${added.length} 条用例加进这次验收</b>${kept ? ` <span class="dim">已同意过的 ${kept} 条照常测</span>` : ''}${approvalDetail(plan, added, kept)}`);
+    out.push(`<span class="tk">批准</span><b>${added.length ? `同不同意把 ${added.length} 条用例加进这次验收` : `同不同意评审单 v${plan.revision} 的改动`}</b>${kept ? ` <span class="dim">已同意过的 ${kept} 条照常测</span>` : ''}${approvalDetail(plan, added, kept)}`);
   }
-  for (const f of (plan?.findings || []).filter(f => findingStatus(f)[1] === 'bad' && !findingProblems(f).length))
-    out.push(decideCard({ ...f, demand: did }, false, { inline: true }));
-  const bq = cs.filter(c => c.kind === 'attention' && c.subject === 'blocker' && c.question);
-  for (const [q, grp] of blockerGroups(bq)) {
+  for (const c of by('finding')) {
+    const f = (plan?.findings || []).find(x => x.id === c.finding);
+    out.push(f ? decideCard({ ...f, demand: did }, false, { inline: true }) : plainOwnerItem(c));
+  }
+  for (const [q, grp] of blockerGroups(by('blocker'))) {
     const cases = [...new Set(grp.map(c => RUN_BY_ID.get(c.run)?.res?.case).filter(Boolean))];
     const c0 = grp[0];
     out.push(`<details class="ctree sfnode st-blocked dz dz-inline dz-blk"><summary><span class="tk">回答</span> <b>${esc(q)}</b> <span class="dim">卡住 ${cases.length} 条用例、${blockerCount(grp)} 条断言</span><span class="dz-act">展开答复</span></summary><div class="ctree-b">`
@@ -2009,10 +2019,15 @@ function ownerTodo(did) {
   }
   // 同一类超过 3 件收成一组（一个需求可能攒了二十几条测法建议），展开后逐条定；「等你处理 N 件」里这一组算一件
   const bySub = new Map();
-  for (const c of cs.filter(c => c.kind === 'attention' && c.answer?.length)) for (const it of c.answer) (bySub.get(c.subject) || bySub.set(c.subject, []).get(c.subject)).push(answerBlock(did, c, it));
+  for (const c of cs.filter(c => !DEDICATED_ANSWER.has(c.subject))) {
+    if (!c.answer?.length) { out.push(plainOwnerItem(c)); continue; }
+    for (const it of c.answer) (bySub.get(c.subject) || bySub.set(c.subject, []).get(c.subject)).push(answerBlock(did, c, it));
+  }
   for (const [sub, blocks] of bySub) out.push(blocks.length <= 3 ? blocks.join('') : `<details class="ctree sfnode dz dz-inline"><summary><span class="tk">${ANSWER_TK[sub] || '回答'}</span> <b>${blocks.length} ${ANSWER_GROUP[sub] || '件事等你定'}</b><span class="dz-act">展开逐条定</span></summary><div class="ctree-b aw-group">${blocks.join('')}</div></details>`);
   return out;
 }
+// 没有专门答复区、也没带答复项的 owner 卡片：照卡片原话列出来（标题 + 交给你的那句话）
+const plainOwnerItem = c => `<span class="tk">回答</span><b>${esc(c.title || '')}</b>${c.question ? `<div class="dim">${esc(clipStr(c.question, 300))}</div>` : ''}`;
 
 // 侧栏：一个需求一行，不管还没跑、在跑还是跑完 —— 点进去永远是同一个需求页（最上面是等你做的事）。
 // 轮次挂在它下面当历史记录；还没跑过的需求只列近 14 天动过的（更早的多半弃用了，link 照样直达）
@@ -2904,10 +2919,12 @@ document.addEventListener('click',async e=>{const btn=e.target.closest('form.ap 
  if(act==='return'&&!note){msg.textContent='退回要写一句：为什么、要怎么改';f.note.focus();return;}
  // 一点就以主人身份落库：先确认，让人看清会记下什么
  if(!confirm('将以 '+${JSON.stringify(OWNER)}+' 的身份记录：'+btn.textContent.trim()+(note?'。'+note:'')))return;
- const u=${JSON.stringify(DECIDE_URL)};msg.textContent='写入中…';
+ const u=${JSON.stringify(DECIDE_URL)};
+ // 批准要先过评审门槛，可能要几十秒：按钮先锁住、提示醒目，免得以为没点上又点一次（12-07 实测点了两次）
+ const bs=[...f.querySelectorAll('button')];bs.forEach(x=>x.disabled=true);msg.className='ap-msg okmsg';msg.textContent='写入中…要核对用例，可能要半分钟，不用再点';
  try{const r=await fetch(u,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:act,demand:f.dataset.d,note,button:btn.textContent.trim()})});
-  const j=await r.json();if(j.held){msg.className='ap-msg okmsg';msg.textContent=j.error;f.querySelectorAll('button').forEach(x=>x.disabled=true);setTimeout(()=>location.reload(),3000);return;}if(!r.ok)throw new Error(j.error||r.status);msg.className='ap-msg okmsg';msg.textContent=act==='approve'?'已批准，刷新后生效':'已退回，执行者会照你的意见改';f.querySelectorAll('button').forEach(x=>x.disabled=true);}
- catch(err){msg.className='ap-msg err';msg.textContent='没写进去：'+err.message}});
+  const j=await r.json();if(j.held){msg.className='ap-msg okmsg';msg.textContent=j.error;f.querySelectorAll('button').forEach(x=>x.disabled=true);setTimeout(()=>location.reload(),3000);return;}if(!r.ok)throw new Error(j.error||r.status);msg.className='ap-msg okmsg';msg.textContent=act==='approve'?'已批准，执行者会开跑':'已退回，执行者会照你的意见改';setTimeout(()=>location.reload(),1500);}
+ catch(err){bs.forEach(x=>x.disabled=false);msg.className='ap-msg err';msg.textContent='没写进去：'+err.message}});
 document.addEventListener('click',e=>{const b=e.target.closest('button.ln-all');if(!b)return;e.preventDefault();const box=b.closest('.lanes');const ds=[...box.querySelectorAll('details.ln')];const open=!ds.every(d=>d.open);ds.forEach(d=>d.open=open);b.textContent=open?'全部收起':'全部展开';});
 // 本机设备一条：管理页面现取（device-board.mjs），本地文件打开的看板取不到就不显示
 (function(){const el=document.getElementById('devboard');if(!el||!document.querySelector('meta[name=ak-gen]'))return;

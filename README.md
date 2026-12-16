@@ -171,6 +171,7 @@ node ../../bin/acceptkit.mjs report $RUN
 2. [001 角色与概念](docs/001-domain.md)
 3. [002 协议](docs/002-protocol.md)：工具怎么和 agent 说话，循环怎么跑
 4. [架构](docs/architecture.md) · [模块约束](docs/constraints.md) · [用例质量标准](docs/case-quality.md) · [finding 怎么写](docs/finding-quality.md)
+5. [钉到性质：预期值从哪来](docs/property-oracle.md) · [跑分：怎么用公开评测衡量 acceptkit](docs/benchmark.md)
 
 `docs/design/` 下是设计过程中的文档，不代表当前行为。
 

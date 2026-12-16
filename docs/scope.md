@@ -5,7 +5,7 @@
 
 ## 流程
 
-0. **建评审单时就定下有没有代码改动**：`plan new <需求> --repo <名>=<路径>`（git 仓、worktree 都行）。工具自己看当前分支相对主干（develop / main / master 里离当前提交最近的那个）改了几个提交、几个文件，记进评审单，不问人。给了 `--range` 用给的；一个仓都不知道才要 `--no-code --why`。有改动时 `next` 先派 `scope_due`（命令已填好），没研究改动 `plan check` 和批准都拦。
+0. **建评审单时就定下有没有代码改动**：`plan new <需求> --repo <名>=<路径>`（git 仓、worktree 都行）。工具自己看当前分支相对主干（develop / main / master 里离当前提交最近的那个）改了几个提交、几个文件，记进评审单，不问人。给了 `--range` 用给的；一个仓都不知道才要 `--no-code --why`，这时还要交需求原文 `--requirement-file`（或 `--no-requirement "<为什么>"`），性质研究从原文出发（见 `docs/property-oracle.md`）。有改动时 `next` 先派 `scope_due`（命令已填好），没研究改动 `plan check` 和批准都拦。
 
 1. **研究**：`acceptkit scope <需求> --range <base>..<head> [--repo <名>=<路径>]`，或 `--patch <文件> --repo <名>=<路径>`。
    - 拿到 MR 的代码（拉分支、取 diff、找被测仓）是宿主 agent 的事；被测仓不给就用 `round repos` 登记的。

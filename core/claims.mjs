@@ -89,6 +89,8 @@ export function effectClaims(text, words = DEFAULT_CLAIM_WORDS, off = []) {
       if (partIn.has(sen.from) || SELF_SCOPE.test(sen.text)) continue;
       if (DECISION_AFTER.test(after) || DECISION_BEFORE.test(before)) continue;
       if (except && except.test(s.slice(Math.max(0, m.index - 8), m.index + m[0].length + 8))) continue;
+      // claims_off 可以写原文里的那个词（「dialog」），也可以写效果词的名字（「弹窗」）：12-07 实测英文断言写 dialog 被拒，只认中文名
+      if (offWords.has(m[0]) || offWords.has(m[0].toLowerCase())) break;
       out.push({ word: w.word || m[0], covers: w.covers, at: m[0] });
       break;
     }
@@ -103,7 +105,9 @@ export function opLayers(ops, opId, platform, host = null) {
   // 与 ops.mjs 的 recipeFor 同口径（宿主自己的配方优先）；不 import 它：ops.mjs 要从这里取 LAYERS 校验登记
   const ps = o.platforms || {};
   const r = (host && ps[`${platform}@${host}`]) || ps[platform];
-  const v = r?.observes ?? o.observes;
+  // 网页载体的观测（exec: web）在页面里求值、读的就是渲染出来的页面：没登记时就是 ui 层。
+  // 12-07 跑分实测：page-text 没登记 observes，英文断言里一出现 dialog / toast 就被 Q22 拦下
+  const v = r?.observes ?? o.observes ?? (r?.exec === 'web' ? 'ui' : null);
   if (!v) return null;
   return [].concat(v).map(String);
 }

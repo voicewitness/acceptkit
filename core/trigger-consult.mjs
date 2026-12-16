@@ -128,74 +128,89 @@ export function uiNames(lines) {
     if (v && !/^\d+$/.test(v) && !/[\\/*^$|]|\.[A-Za-z]{2,5}$/.test(v)) out.add(v); }
   return [...out];
 }
-/** 这些界面上的字在被测代码里找不找得到（逐字）→ 找不到的名单。界面文字在资源 / 代码里，只搜这些文件 */
-// 一个仓只搜一遍：所有名字一起给，-o 只回命中的那段字，看哪些名字出现过（逐个名字各搜一遍，大仓上一条用例要几分钟）
-// 结果按「仓 + 当前提交」缓存：同一个提交上一个字在不在不会变，连续写回十几条用例不用每次重搜大仓。缓存放项目数据目录（cacheDir 由调用方给）
+/** 这些界面上的字在被测代码里找不找得到（逐字）→ 找不到的名单（确定找不到的才算；没登记被测仓 → null）。和 uiNameStates 同一份缓存、同一个口径 */
 export function missingNames(repos, names, cacheFile = null) {
   if (!repos.length) return null;
-  const left = new Set(names);
-  let cache = {}; if (cacheFile) { try { cache = JSON.parse(readFileSync(cacheFile, 'utf8')); } catch { cache = {}; } }
-  const absent = new Map();
-  for (const r of repos) {
-    const head = String(spawnSync('git', ['-C', r.path, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout || '').trim();
-    const c = cache[r.path]?.head === head ? cache[r.path] : (cache[r.path] = { head, found: [], absent: [] });
-    for (const n of [...left]) if (c.found.includes(n)) left.delete(n);
-    const todo = [...left].filter(n => !c.absent.includes(n));
-    absent.set(r.path, c);
-    if (!todo.length) continue;
-    const x = spawnSync('git', ['-C', r.path, 'grep', '-h', '-o', '-I', '-F', ...todo.flatMap(n => ['-e', n]), '--', '*.xml', '*.strings', '*.json', ...CODE_FILES],
-      { encoding: 'utf8', timeout: 60000, maxBuffer: 64 * 1024 * 1024 });
-    const hits = new Set(String(x.stdout || '').split('\n'));
-    for (const n of todo) { if (hits.has(n)) { c.found.push(n); left.delete(n); } else c.absent.push(n); }
-  }
-  if (cacheFile) { try { mkdirSync(join(cacheFile, '..'), { recursive: true }); writeFileSync(cacheFile, JSON.stringify(cache)); } catch { /* 缓存写不了就下次再搜 */ } }
-  return names.filter(n => left.has(n));
-}
-export function _missingNamesUncached(repos, names) {
-  if (!repos.length) return null;
-  const left = new Set(names);
-  for (const r of repos) {
-    if (!left.size) break;
-    const x = spawnSync('git', ['-C', r.path, 'grep', '-h', '-o', '-I', '-F', ...[...left].flatMap(n => ['-e', n]), '--', '*.xml', '*.strings', '*.json', ...CODE_FILES],
-      { encoding: 'utf8', timeout: 60000, maxBuffer: 64 * 1024 * 1024 });
-    for (const hit of new Set(String(x.stdout || '').split('\n'))) left.delete(hit);
-  }
-  return names.filter(n => left.has(n));
+  const st = uiNameStates(repos, names, cacheFile);
+  return names.filter(n => st.get(n) === 'missing');
 }
 /**
- * 界面字三态 → Map(名字 → found | missing | unknown)。fail-closed：
+ * 界面字三态 → Map(名字 → found | missing | unknown)。界面文字在资源 / 代码里，只搜这些文件；所有名字一起给、一个仓只搜一遍。
+ * fail-closed：
  *   没登记被测仓 → 全部 unknown（查不了不等于找到了）
- *   git grep 出错 / 超时（status 不是 0 也不是 1、或有 error / signal）→ 那个仓查不了；没在别的仓找到的记 unknown，不写缓存
- *   工作区有未提交的改动 → 不读也不写缓存（缓存按提交算，改动里的字可能刚加）
- * 只有确定的 found / missing 进缓存
+ *   git grep 出错 / 超时 → 那个仓查不了；没在别的仓找到的记 unknown，不写缓存；同一进程里不再重搜这个仓
+ * 缓存（按仓）：{ head, dirty: [有过未提交改动的文件], found: { 名字: [命中的文件] }, absent: [名字] }
+ *   found / absent 只对 dirty 以外的文件作数 —— 那些文件的内容就是 head 的内容。查的时候：
+ *   命中文件里有一个现在没改过 → found；其余名字只在「记过的 dirty ∪ 现在改过的」那几个文件里重搜。
+ *   12-07 实测：被测大仓常年有一两处没提交的改动，原来一有改动就整仓重搜（一次 20 秒，每条用例一次），
+ *   看板上点「同意」两分钟没反应
  */
-const REPO_STATE = new Map();
+const REPO_STATE = new Map(), REPO_FAILED = new Set();
+const GREP_FILES = ['*.xml', '*.strings', '*.json', ...CODE_FILES];
+function repoState(path) {
+  if (!REPO_STATE.has(path)) {
+    const head = String(spawnSync('git', ['-C', path, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout || '').trim();
+    const d = spawnSync('git', ['-C', path, 'diff', 'HEAD', '--name-only'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 120000 });
+    REPO_STATE.set(path, head && !d.error && !d.signal && d.status === 0 ? { head, dirty: new Set(String(d.stdout).split('\n').filter(Boolean)) } : null);
+  }
+  return REPO_STATE.get(path);
+}
+/**
+ * 名字在哪些文件里 → Map(名字 → 命中的文件，没改过的最多记 3 个、改过的全记)；查不了 → null。
+ * 先 git grep -l 拿含任一名字的文件，再逐个文件看含哪些名字：-o 在大仓上要把每处命中都吐出来，
+ * 「Log in」「Privacy」这种常见词一次 137 秒（12-07 实测），-l 只要 20 秒
+ */
+function grepNames(path, names, pathspec, dirty = new Set()) {
+  const x = spawnSync('git', ['-C', path, 'grep', '-l', '-z', '-I', '-F', ...names.flatMap(n => ['-e', n]), '--', ...pathspec],
+    { encoding: 'utf8', timeout: 120000, maxBuffer: 256 * 1024 * 1024 });
+  if (x.error || x.signal || (x.status !== 0 && x.status !== 1)) return null;
+  const hits = new Map(names.map(n => [n, []])), clean = new Map(names.map(n => [n, 0]));
+  for (const file of String(x.stdout || '').split('\0').filter(Boolean)) {
+    const want = names.filter(n => clean.get(n) < 3 || dirty.has(file)); if (!want.length) continue;
+    let t; try { t = readFileSync(join(path, file), 'utf8'); } catch { continue; }
+    for (const n of want) if (t.includes(n)) { hits.get(n).push(file); if (!dirty.has(file)) clean.set(n, clean.get(n) + 1); }
+    if (![...clean.values()].some(v => v < 3) && !dirty.size) break;
+  }
+  for (const [n, fs] of hits) if (!fs.length) hits.delete(n);
+  return hits;
+}
 export function uiNameStates(repos, names, cacheFile = null) {
   const uniq = [...new Set(names)], st = new Map(uniq.map(n => [n, 'unknown']));
   if (!repos.length || !uniq.length) return st;
   let cache = {}; if (cacheFile) { try { cache = JSON.parse(readFileSync(cacheFile, 'utf8')); } catch { cache = {}; } }
-  const left = new Set(uniq); let failed = false, dirtyCache = false;
+  const left = new Set(uniq); let failed = false, wrote = false;
   for (const r of repos) {
     if (!left.size) break;
-    // 仓的提交号和有没有未提交改动，一个进程里只看一次（大仓上 git status 一次要几十秒，状态 / 打包会对每条用例都问）
-    const rs = REPO_STATE.get(r.path) || REPO_STATE.set(r.path, { head: String(spawnSync('git', ['-C', r.path, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout || '').trim(),
-      dirty: String(spawnSync('git', ['-C', r.path, 'status', '--porcelain', '-uno'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 120000 }).stdout || '').trim().length > 0 }).get(r.path);
-    const { head, dirty } = rs;
-    const c = !dirty && head && cache[r.path]?.head === head ? cache[r.path] : null;
-    if (c) for (const n of [...left]) if (c.found.includes(n)) { st.set(n, 'found'); left.delete(n); }
-    const todo = [...left].filter(n => !(c && c.absent.includes(n)));
-    if (!todo.length) continue;
-    const x = spawnSync('git', ['-C', r.path, 'grep', '-h', '-o', '-I', '-F', ...todo.flatMap(n => ['-e', n]), '--', '*.xml', '*.strings', '*.json', ...CODE_FILES],
-      { encoding: 'utf8', timeout: 60000, maxBuffer: 64 * 1024 * 1024 });
-    if (x.error || x.signal || (x.status !== 0 && x.status !== 1)) { failed = true; continue; }
-    const hits = new Set(String(x.stdout || '').split('\n'));
-    const rec = !dirty && head ? (cache[r.path]?.head === head ? cache[r.path] : (cache[r.path] = { head, found: [], absent: [] })) : null;
-    for (const n of todo) { if (hits.has(n)) { st.set(n, 'found'); left.delete(n); rec?.found.push(n); } else rec?.absent.push(n); }
-    if (rec) dirtyCache = true;
+    const rs = REPO_FAILED.has(r.path) ? null : repoState(r.path);
+    if (!rs) { failed = true; continue; }
+    let c = cache[r.path];
+    if (!c || c.head !== rs.head || Array.isArray(c.found) || !Array.isArray(c.dirty)) c = cache[r.path] = { head: rs.head, dirty: [], found: {}, absent: [] };
+    const absent = new Set(c.absent), recheck = [], fresh = [];
+    for (const n of left) {
+      if ((c.found[n] || []).some(f => !rs.dirty.has(f))) { st.set(n, 'found'); left.delete(n); }
+      else if (c.found[n] || absent.has(n)) recheck.push(n); else fresh.push(n);
+    }
+    // 没记过的名字：整仓搜一遍，记下 dirty 以外文件里的命中
+    if (fresh.length) {
+      const hits = grepNames(r.path, fresh, GREP_FILES, rs.dirty);
+      if (!hits) { REPO_FAILED.add(r.path); failed = true; continue; }
+      for (const n of fresh) { const fs = [...(hits.get(n) || [])], clean = fs.filter(f => !rs.dirty.has(f));
+        if (clean.length) c.found[n] = clean.slice(0, 3); else { c.absent.push(n); absent.add(n); }
+        if (fs.length) { st.set(n, 'found'); left.delete(n); } }
+      c.dirty = [...new Set([...c.dirty, ...rs.dirty])]; wrote = true;
+    }
+    // 记过但不能直接信的：只搜改过的那几个文件（记的时候改过的 + 现在改过的）
+    const few = [...new Set([...c.dirty, ...rs.dirty])].filter(f => existsSync(join(r.path, f)));
+    const todo = recheck.filter(n => left.has(n));
+    if (todo.length && few.length) {
+      const hits = grepNames(r.path, todo, few);
+      if (!hits) { failed = true; continue; }
+      for (const n of todo) if (hits.has(n)) { st.set(n, 'found'); left.delete(n); }
+    }
   }
   // 所有仓都确定搜过还没找到才算 missing；有仓查不了就仍是 unknown
   if (!failed) for (const n of left) st.set(n, 'missing');
-  if (cacheFile && dirtyCache) { try { mkdirSync(join(cacheFile, '..'), { recursive: true }); writeFileSync(cacheFile, JSON.stringify(cache)); } catch { /* 缓存写不了就下次再搜 */ } }
+  if (cacheFile && wrote && !failed) { try { mkdirSync(join(cacheFile, '..'), { recursive: true }); writeFileSync(cacheFile, JSON.stringify(cache)); } catch { /* 缓存写不了就下次再搜 */ } }
   return st;
 }
 /** 一批行里的名字一次查完 → Map(名字 → 找不到) */
@@ -226,7 +241,8 @@ export function realOps(ops, anchors, per = 6) {
 export function findStep(c, nodeId) { let hit = null; walkSteps(c.tree, x => { if (x.id === nodeId) hit = x; }); return hit; }
 /** 用例里所有不是真实触发的步骤（注入 / 说不清）→ [{ id, n, from }] */
 export function nonRealSteps(c, ops) {
-  const out = []; walkSteps(c.tree, ({ id, n }) => { const s = stepInput(n, ops, typeof c.input === 'string' ? { from: c.input } : c.input); if (s.from === 'injected' || s.from === 'unknown') out.push({ id, n, ...s }); });
+  const out = []; walkSteps(c.tree, ({ id, n }) => { if (n.kind === 'group') return; // 分组标题不是一步操作（与 inputOfExpect 同口径）
+    const s = stepInput(n, ops, typeof c.input === 'string' ? { from: c.input } : c.input); if (s.from === 'injected' || s.from === 'unknown') out.push({ id, n, ...s }); });
   return out;
 }
 

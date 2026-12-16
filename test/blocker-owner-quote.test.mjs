@@ -30,7 +30,7 @@ function project(unlock) {
     kind: 'dependency', text: 'two groups only on the staging build', unlock, reported: true, raised_at: '2026-11-06T00:00:00Z', answer: null,
     ask: { question: 'Close it via the design-doc appendix as you said earlier?', why: 'host routing is not this change',
       options: [{ label: 'close via appendix', effect: 'closed' }, { label: 'measure on device', effect: 'retest' }], recommend: 'first' } }) + '\n');
-  const made = spawnSync(process.execPath, [BIN, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', 't', '--platform', 'android'], { cwd: dir, encoding: 'utf8', env: { ...process.env, ACCEPTKIT_PROJECT: dir } });
+  const made = spawnSync(process.execPath, [BIN, 'plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', 't', '--platform', 'android'], { cwd: dir, encoding: 'utf8', env: { ...process.env, ACCEPTKIT_PROJECT: dir } });
   assert.equal(made.status, 0, made.stderr);
   return dir;
 }

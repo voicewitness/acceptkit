@@ -20,7 +20,7 @@ test('同条件阻塞沿用已有答复：不再待提；--raise 落盘沿用；
   writeFileSync(join(dir, 'acceptkit.project.json'), JSON.stringify({ name: 't', gate: { allow: [] } }));
   writeFileSync(join(dir, 'cases', 'c1.case.json'), JSON.stringify({ case: 'c1', title: '首页问候语', platform: 'web', input: 'real', classifications: { carrier: ['page'] },
     tree: [{ op: '打开「首页」', tags: { carrier: 'page' }, shows: ['你好'], expect: [{ id: 'E1', assert: '显示「你好」' }, { id: 'E2', assert: '显示头像' }] }] }));
-  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   ok(dir, 'run', 'c1', '--demand', 'D1');

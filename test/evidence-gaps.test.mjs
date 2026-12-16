@@ -88,3 +88,13 @@ test('validate 命令也跑 Q21：命令行这条路径以前不传操作库，�
   const r = spawnSync(process.execPath, [BIN, 'validate', 'c1'], { cwd: dir, encoding: 'utf8', env: { ...process.env, ACCEPTKIT_PROJECT: dir, HOME: dir } });
   assert.match(r.stdout + r.stderr, /Q21[^\n]*E1[^\n]*read-ring/);
 });
+
+test('外挂观测（via=sidecar）不是界面断言：不要求 ui_observe 截图，observe 亲自采的 sidecar 日志就算证据齐', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'acceptkit-sidecar-gap-'));
+  mkdirSync(join(dir, 'evidence', 'sidecar'), { recursive: true });
+  writeFileSync(join(dir, 'evidence', 'sidecar', 's.log'), 'LIT h-1 n=1');
+  const ops = { 'sidecar-read': { platforms: { android: { exec: 'sidecar-log' } } } };
+  const expects = [{ id: 'L1', via: 'sidecar', why_not_ui: '方法调用只在进程内' }];
+  const res = { platform: 'android', results: { L1: { status: 'fail', evidence: ['evidence/sidecar/s.log'], observed: { op: 'sidecar-read' } } } };
+  assert.deepEqual(assertionGaps(dir, res, { expects, ops }), {});
+});

@@ -110,7 +110,7 @@ test('H3 / H4：绑定了验收的会话没做完不让停，做完解绑；没�
   const stop = (session = 'sess-1') => hook('H3', { hook_event_name: 'Stop', session_id: session, cwd: '/tmp', stop_hook_active: false });
   assert.equal(stop(), null, '没绑定：放行');
   assert.match(hook('H4', { hook_event_name: 'UserPromptSubmit', prompt: '帮我验收一下首页', session_id: 'sess-1', cwd: '/tmp' }).hookSpecificOutput.additionalContext, /acceptkit loop start/);
-  assert.equal(ak(['plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web']).status, 0);
+  assert.equal(ak(['plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web']).status, 0);
   assert.match(ak(['loop', 'start', 'D1']).stdout, /这个会话在验收 D1/);
   const r = stop();
   assert.equal(r.decision, 'block');
@@ -178,7 +178,7 @@ test('H1 触发条件包含 --serial 这类参数：别的工具带着验收设�
 
 test('loop stop：还有能做的事就要写理由；理由和剩下的件数记下来，看板摆给 owner', async () => {
   const { dir, ak, hook } = setup();
-  assert.equal(ak(['plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web']).status, 0);
+  assert.equal(ak(['plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web']).status, 0);
   assert.equal(ak(['loop', 'start', 'D1']).status, 0);
   const bare = ak(['loop', 'stop']);
   assert.notEqual(bare.status, 0);

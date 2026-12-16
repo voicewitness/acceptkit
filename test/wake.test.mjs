@@ -45,7 +45,7 @@ test('loop start/stop 自动采集宿主框架与会话 ID，wake --dry-run 生�
   const dir = makeProject();
   const ok = (args, env = {}) => { const r = runAk(dir, args, env); assert.equal(r.status, 0, `${args.join(' ')}\n${r.stderr}`); return r; };
 
-  ok(['plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web']);
+  ok(['plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web']);
   ok(['plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加问候', '--reuse', 'c1', '--risk', '漏展示', '--uncovered', '其他页']);
 
   // 在 Claude Code 环境里 loop start，再在只剩等 owner 时 loop stop
@@ -79,7 +79,7 @@ test('看板 /decide 批准后内部静默唤醒已停会话；若 wait 进程�
   writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
 
   const ok = (args, env = {}) => { const r = runAk(dir, args, env); assert.equal(r.status, 0, `${args.join(' ')}\n${r.stderr}`); return r; };
-  ok(['plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web']);
+  ok(['plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web']);
   ok(['plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加问候', '--reuse', 'c1', '--risk', '漏展示', '--uncovered', '其他页']);
   ok(['loop', 'start', 'D1'], { CURSOR_AGENT: '1', CURSOR_CONVERSATION_ID: 'chat-demo-77' });
   ok(['loop', 'stop'], { CURSOR_AGENT: '1', CURSOR_CONVERSATION_ID: 'chat-demo-77' });

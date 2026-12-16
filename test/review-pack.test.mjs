@@ -103,3 +103,31 @@ test('附带记录算进指纹：记录变了复核作废；升级前只记图�
   writeFileSync(join(rd, 'result.json'), JSON.stringify(r, null, 2));
   assert.equal(count(), 2);
 });
+
+test('同一步有一份过了盲审，之前被驳回的步骤截图算被取代、不再挡；断言证据不适用', async () => {
+  const { supersededStepKeys } = await import('../core/evidence-gate.mjs');
+  const it = (scope, key, state) => ({ scope, key, rv: { state } });
+  const items = [
+    it('step:n1', 'step:n1::a.png', 'insufficient'), it('step:n1', 'step:n1::b.png', 'ok'),
+    it('step:n2', 'step:n2::c.png', 'insufficient'), it('step:n2', 'step:n2::d.png', 'pending'),
+    it('E1', 'E1::e.json', 'insufficient'), it('E1', 'E1::f.json', 'ok'),
+  ];
+  assert.deepEqual([...supersededStepKeys(items)], ['step:n1::a.png']);
+});
+
+test('一步挂多张图：每张图的盲审包用它自己工具记录里的说明，不用步骤上最后那张的', async () => {
+  const { reviewPacket } = await import('../core/evidence-gate.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'ak-cap-'));
+  mkdirSync(join(dir, 'shots'));
+  for (const [f, label] of [['app-01-a.png', '留空被拦'], ['app-03-b.png', '计数 4000/4000']]) {
+    writeFileSync(join(dir, 'shots', f), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(join(dir, 'shots', f.replace('.png', '.json')), JSON.stringify({ kind: 'process_shot', platform: 'web', label, step: 'n2' }));
+  }
+  const c = { case: 'x', title: 'x', tree: [{ op: '填描述', expect: [] }] };
+  const r = { steps: { n2: { op: '填描述', note: '计数 4000/4000', evidence: ['shots/app-01-a.png', 'shots/app-03-b.png'] } } };
+  const pk = k => reviewPacket({ key: k, c, r, dir, expectOf: () => null, nodeOf: () => ({ op: '填描述' }) });
+  const a = pk('step:n2::shots/app-01-a.png'), b = pk('step:n2::shots/app-03-b.png');
+  assert.match(a, /执行者的说明：留空被拦/);
+  assert.doesNotMatch(a, /执行者的说明：计数/);
+  assert.match(b, /执行者的说明：计数 4000\/4000/);
+});

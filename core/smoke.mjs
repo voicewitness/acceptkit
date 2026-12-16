@@ -57,7 +57,15 @@ export function smokeState(runs, spec) {
 const sh = (bin, args, timeout = 20_000) => { const r = spawnSync(bin, args, { encoding: 'utf8', timeout, maxBuffer: 64 << 20 }); return { ok: r.status === 0, out: (r.stdout || '').trim(), err: (r.stderr || '').trim() }; };
 
 /** 宿主机：swap 用量和负载。模拟器在 swap 打满时会成片挂掉（实测 swap 31.4/32G 那天模拟器连挂十几轮） */
-export function hostChecks({ maxSwapPct = 80, maxLoadPerCore = 1.5 } = {}, read = { swap: () => sh('sysctl', ['vm.swapusage']).out, load: () => loadavg()[0], cores: () => cpus().length }) {
+/** 每个平台在跑几台模拟器：iOS 数 simctl 里 Booted 的，Android 数 adb 里 emulator-* 的。读不到给 null */
+export function runningSims(platform) {
+  if (platform === 'ios') { const r = sh('xcrun', ['simctl', 'list', 'devices', 'booted']); return r.ok ? (r.out.match(/\(Booted\)/g) || []).length : null; }
+  if (platform === 'android') { const r = sh('adb', ['devices']); return r.ok ? r.out.split('\n').filter(l => /^emulator-\d+\s+device\b/.test(l)).length : null; }
+  return null;
+}
+// 每个平台允许不看负载、直接开跑的模拟器台数（用户 2026-12-07：「至少能各端跑 2 个 simulator 再去看负载」）
+export const FREE_SIMS_PER_PLATFORM = 2;
+export function hostChecks({ maxSwapPct = 80, maxLoadPerCore = 1.5, platform = null, freeSims = FREE_SIMS_PER_PLATFORM } = {}, read = { swap: () => sh('sysctl', ['vm.swapusage']).out, load: () => loadavg()[0], cores: () => cpus().length, sims: runningSims }) {
   const out = [];
   const s = read.swap();
   const m = /total = ([\d.]+)M\s+used = ([\d.]+)M/.exec(s || '');
@@ -65,7 +73,13 @@ export function hostChecks({ maxSwapPct = 80, maxLoadPerCore = 1.5 } = {}, read 
   else { const pct = Number(m[1]) ? Math.round(Number(m[2]) / Number(m[1]) * 100) : 0;
     out.push({ id: 'host_swap', title: '宿主机 swap', ok: pct <= maxSwapPct, reading: s, ...(pct > maxSwapPct ? { why: `swap 用了 ${pct}%（上限 ${maxSwapPct}%）：先关掉不用的模拟器 / 浏览器再冒烟` } : {}) }); }
   const l = read.load(), n = read.cores(), per = l / n;
-  out.push({ id: 'host_load', title: '宿主机负载', ok: per <= maxLoadPerCore, reading: `load1=${l.toFixed(2)} cores=${n}`, ...(per > maxLoadPerCore ? { why: `每核负载 ${per.toFixed(2)}（上限 ${maxLoadPerCore}）` } : {}) });
+  // 本平台在跑的模拟器（含本轮这台）不超过 freeSims 台：负载只记读数、不挡闸；超过了才按每核负载判
+  const sims = platform && read.sims ? read.sims(platform) : null;
+  const free = sims != null && sims <= freeSims;
+  const reading = `load1=${l.toFixed(2)} cores=${n}${sims != null ? ` ${platform}_sims=${sims}` : ''}`;
+  out.push({ id: 'host_load', title: '宿主机负载', ok: free || per <= maxLoadPerCore, reading,
+    ...(free && per > maxLoadPerCore ? { note: `每核负载 ${per.toFixed(2)} 超过 ${maxLoadPerCore}，但 ${platform} 只在跑 ${sims} 台模拟器（≤${freeSims} 台不看负载）` } : {}),
+    ...(!free && per > maxLoadPerCore ? { why: `每核负载 ${per.toFixed(2)}（上限 ${maxLoadPerCore}）${sims != null ? `，${platform} 在跑 ${sims} 台模拟器（超过 ${freeSims} 台才看负载）` : ''}` } : {}) });
   return out;
 }
 

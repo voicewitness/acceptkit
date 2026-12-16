@@ -234,7 +234,7 @@ test('用例质量：新增用例不达标不能批准、不能开跑；存量�
   assert.equal(ak(dir, 'validate', 'c1').status, 0, '没登记基线时只提示不拦');
   assert.match(ak(dir, 'doctor', '--fix').stdout, /已登记用例质量基线：1 条存量用例/);
   let r = ak(dir, 'validate', 'c1');
-  assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /存量质量债 10 处/);   // 4 条断言、没有结论树：Q29；操作那一步没说怎么触发：Q31；用例不清晰（步骤 1 处、机判预期没写人怎么看 3 处）：Q37
+  assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /存量质量债 12 处/);   // Q46 / Q47：说了约束 / 内容的那条没写预期出处、没填越界值；4 条断言、没有结论树：Q29；操作那一步没说怎么触发：Q31；用例不清晰（步骤 1 处、机判预期没写人怎么看 3 处）：Q37
   // 改存量用例：新加一条没有判定方式的断言 → 只拦新问题
   LEGACY.tree[0].expect.push({ id: 'E10', assert: '另一条人工看的断言' });
   writeFileSync(join(dir, 'cases', 'c1.case.json'), JSON.stringify(LEGACY));

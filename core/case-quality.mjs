@@ -16,12 +16,23 @@ import { normalizePlatforms } from './platform.mjs';
 import { loadQualityBaseline } from './store/db.mjs';
 import { hostOfCase } from './hosts.mjs';
 import { caseClarity } from './clarity.mjs';
+import { layersSaid, ORACLE_FROM, ORACLE_SAY, patternById, nearestPattern } from './property-catalog.mjs';
 import { caseInputs, walkSteps, inputShapeProblems, countsAsReal, INPUTS } from './input-source.mjs';
 // 冒烟 / 探针读的是运行时装配值，不是在验功能，不套输入来源的规则
 const NO_INPUT_KIND = new Set(['probe', 'smoke']);
+// 越界值 / 合法值有没有出现在步骤里：原样包含，或去掉标点空白、不分大小写后包含（「min 1, max 10」对上「min 1 max 10」）。
+// 全是空白的值（越界值就是「只填空格」）只认原样包含
+const squash = t => String(t).toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+const mentions = (text, v) => text.includes(v) || (!!squash(v) && squash(text).includes(squash(v)));
+const allNodes = ns => (ns || []).flatMap(n => [n, ...allNodes(n.children)]);
 // 一步：一个动作。连接词 / 分号 / 箭头连着几个动作就算几步（只认形状）
 const STEP_MAX = 40;
-const MULTI_ACTION = /[；;]|→|->|，(然后|再|并|接着|之后)|(然后|接着)[^，。]{2,}/;
+// 长度按读的分量算：一个汉字算 1，一个英文词算 1.5（同样一句话英文的字符数是中文的三四倍，按字符算英文用例句句超长：12-07 跑分实测）
+export const textSize = t => { const s = String(t || ''); const zh = (s.match(/[\u3400-\u9fff]/g) || []).length;
+  // 超过 30 个字符、中间没空格的一串不是能读的词（哈希、长路径、乱码），按字符算
+  const words = s.replace(/[\u3400-\u9fff]/g, ' ').match(/[A-Za-z0-9][\w'.-]*/g) || [];
+  return zh + Math.ceil(words.reduce((n, w) => n + (w.length > 30 ? w.length : 1.5), 0)); };
+const MULTI_ACTION = /[；;]|→|->|，(然后|再|并|接着|之后)|(然后|接着)[^，。]{2,}|,?\s+(and )?then\s/i;
 // 配置赋值：代码名 / 开关样的名字 = 取值（true / false / 数字 / 短标识）。只按形状认
 const configAssignments = t => [...t.matchAll(/([A-Za-z_][A-Za-z0-9_.]{3,})\s*[=＝]\s*(true|false|on|off|\d+(?:\.\d+)?|[A-Za-z_][A-Za-z0-9_]{0,24})(?![A-Za-z0-9_])/gi)]
   .filter(m => !/^(https?|url|host|path)$/i.test(m[1])).map(m => `${m[1]}=${m[2]}`);
@@ -57,7 +68,7 @@ const EXEC_STATE_KEYS = ['status', 'result', 'blocked_on', 'root_cause', 'eviden
 const EXEC_STATE_TEXT = /(待测|待真机核对|当前必红|已验证通过|本轮通过|暂时跳过)/;
 const NODE_KEYS = new Set(['op', 'tags', 'expect', 'children', 'conclusion', 'given', 'op_id', 'data', 'id', 'note', 'notes', 'applies', 'danger', 'shows', 'quality_waive', 'input', 'config', 'config_unset', 'params', 'kind', 'nid']);
 const EXPECT_KEYS = new Set(['id', 'assert', 'machine', 'observe', 'applies', 'platform', 'platforms', 'expect_data', 'desc', 'revisions', 'revision', 'assert_orig', 'assert_changelog',
-  'note', 'notes', 'scope_note', 'requires_uninstall', 'uninstall_why', 'tags', 'origin', 'source', 'judge', 'human_why', 'quality_waive', 'via', 'why_not_ui', 'why_not_ui_checked', 'seen_at', 'claims_off', 'why_presence_only', 'detail', 'history', 'input', 'see', 'because', 'role', 'demand_ref']);
+  'note', 'notes', 'scope_note', 'requires_uninstall', 'uninstall_why', 'tags', 'origin', 'source', 'judge', 'human_why', 'quality_waive', 'via', 'why_not_ui', 'why_not_ui_checked', 'seen_at', 'claims_off', 'why_presence_only', 'detail', 'history', 'input', 'see', 'because', 'role', 'demand_ref', 'oracle']);
 const clauses = s => String(s).split(/[；;]|，且|并且|同时|以及/).map(x => x.trim()).filter(x => x.length >= 4);
 const norm = s => String(s).replace(/\s+/g, '').replace(/[0-9]+/g, '#');
 // 代码名：读的人得认识代码才看得懂的词 —— 下划线 / 点 / 冒号 / 斜杠连起来的标识符、小写开头的驼峰、JSON 片段、文件:行号。
@@ -68,6 +79,7 @@ const ASSERT_MAX = 80, CLAIM_MAX = 40, CLAIM_FANOUT = 7;
 // 行话清单在 core/jargon.mjs（看板上给 owner 看的字段共用一份）
 export { JARGON, jargonHits } from './jargon.mjs';
 import { JARGON, jargonHits } from './jargon.mjs';
+import { sidecarCaseIssues } from './sidecar.mjs';
 
 /** 遍历：每个节点给出 { n, path, parent, siblings } */
 function walkNodes(tree, fn, path = [], parent = null) {
@@ -80,14 +92,83 @@ function walkNodes(tree, fn, path = [], parent = null) {
 const subtreeExpects = n => [...(n.expect || []), ...(n.children || []).flatMap(subtreeExpects)];
 const subtreeOps = n => [n.op || '', ...(n.children || []).flatMap(subtreeOps)];
 
-const VIAS = ['ui', 'log', 'diag', 'debugger', 'cli'];
+const VIAS = ['ui', 'log', 'diag', 'debugger', 'cli', 'sidecar'];
+// 一条判据是不是钉到了值：拿一个写在用例里的具体值去比（eq "Saved" / contains "@" / lt 5 / 匹配某个格式）。
+// 只看有没有、只判 true / false 的不算 —— true / false 多半是页面脚本自己比完了，比的是什么读的人看不到（12-08 跑分复盘）
+const pinnedCheck = ch => {
+  const [k, x] = Object.entries(ch.predicate || {})[0] || [];
+  if (!k || NEG_PRED.has(k) || k === 'empty' || k === 'nonempty') return false;
+  // eq 0 在这里算钉到了值：「增加了 0 条」「不匹配的有 0 个」是约束类最直接的判法（12-08 跑分：被当成只判有没有）
+  if (k === 'eq' && String(x) === '0') return true;
+  if (isPresenceCheck(ch)) return false;
+  return typeof x !== 'boolean' && x !== 'true' && x !== 'false';
+};
+const bindingsOf = o => o?.by ? Object.values(o.by) : [o];
+// 从根到这条断言所在节点的每一步：断言说「不能填负数」，路上得真有一步填了负数
+function pathTo(tree, target) {
+  let found = null;
+  (function w(ns, up) { for (const n of ns || []) { if (found) return; const p = [...up, n]; if (n === target) { found = p; return; } w(n.children, p); } })(tree, []);
+  return found || [];
+}
+const stepText = n => [n.op, JSON.stringify(n.params || {}), JSON.stringify(n.data || {})].join(' ');
 export const RULES = [
+  // ── 性质（2026-12-08）：AI 写的断言常停在「有内容 / 能提交」，或者预期值是从被测页面上抄的 ——
+  // 跑分实测：报出来的问题 84% 是真的，但真问题只找到 36%：内容类判了「有字」没判「字对不对」，约束类没真的去填该被拒的值。
+  // 标准与数据见 docs/property-oracle.md，性质目录 core/property-catalog.mjs，研究入口 acceptkit props
+  { id: 'Q46', level: 'block', since: '2026-12-08', title: '说了显示什么 / 不能做什么 / 做了之后怎样：判据钉到值，写明预期从哪来',
+    why: '判据只看「有没有」、或者只判页面脚本算出来的 true / false，功能做错了也照样通过，读的人也看不到比的是什么；预期值从被测页面上当场抄来，页面错了预期跟着错，这条就抓不出问题',
+    fix: '判据写成拿具体值去比（eq "…" / contains "…" / 数值比较 / 匹配格式）；断言上写 oracle: { from, cite }：from 是 ' + ORACLE_FROM.map(k => `${k}（${ORACLE_SAY[k]}）`).join(' / ')
+      + '，cite 写出处本身（需求原句、填的是哪一步的哪个值、算式、对照的是哪一页、哪条常识）；需求没写、常识也定不了的写 from: owner，评审时问 owner。该钉哪些性质：acceptkit props <需求>。确实只测有没有的写 why_presence_only',
+    check: ({ c }) => {
+      if (c.kind === 'probe' || c.kind === 'smoke') return [];
+      const out = [];
+      for (const { e } of expects(c)) {
+        if (!e.observe || e.judge === 'human' || !layersSaid(e.assert).length) continue;
+        const o = e.oracle, why = [];
+        if (!o || typeof o !== 'object') why.push('没写预期出处（oracle: { from, cite }）');
+        else {
+          if (!ORACLE_FROM.includes(o.from)) why.push(`oracle.from「${o.from ?? ''}」不是出处之一（${ORACLE_FROM.join(' / ')}）；被测页面上当场读到的值不算出处`);
+          if (String(o.cite || '').trim().length < 4) why.push('oracle.cite 没写出处本身');
+          if (o.pattern && !patternById(o.pattern)) why.push(`oracle.pattern「${o.pattern}」不在性质目录里${nearestPattern(o.pattern) ? `，是不是「${nearestPattern(o.pattern)}」` : ''}（acceptkit props --list）`);
+        }
+        if (!e.why_presence_only && !bindingsOf(e.observe).some(b => (b?.checks || []).some(pinnedCheck)))
+          why.push('判据都只看有没有、或只判 true / false：把要比的值写进判据');
+        if (why.length) out.push({ at: e.id, msg: why.join('；') });
+      }
+      return out;
+    } },
+  { id: 'Q47', level: 'block', since: '2026-12-08', title: '说了「不能 / 必须 / 只能」的断言：路上要真有一步填了该被拒的值，同一条用例里也要填过刚好合法的值',
+    why: '约束类断言最常见的写法是只走合法的路，「不能选过去的日期」从头到尾没人选过过去的日期，功能没做也照样通过（跑分训练集里约束类 28% 的检查项应用做错了，日期方向、起止先后、重复提交错得最多）',
+    fix: 'oracle.probe 写这条用的越界值（例：「昨天」「-1」「同一封邮件再报一次」），并在通往这条断言的某一步真的填它（op 或 params 里看得到）；判据写被拒的样子：提示文字、记录数不变。oracle.valid 写紧挨着边界、该被收下的值（例：「今天」「0」「另一封邮件」），同一条用例里某一步也要真的填它 —— 只测越界一侧，规则写严了（合法的也拒）照样通过',
+    check: ({ c }) => {
+      if (c.kind === 'probe' || c.kind === 'smoke') return [];
+      const out = [];
+      for (const { e, n } of expects(c)) {
+        if (!e.observe || e.judge === 'human' || !layersSaid(e.assert).includes('constraint')) continue;
+        // 不 trim：越界值可以就是「只有空格」
+        const probe = String(e.oracle?.probe ?? '');
+        if (!probe.length) { out.push({ at: e.id, msg: '没写 oracle.probe（用哪个该被拒的值去碰）' }); continue; }
+        // 越界值可能写在步骤里，也可能直接写在这条断言的观测脚本里（一段脚本里填值、提交、读结果）
+        if (!pathTo(c.tree, n).some(x => mentions(stepText(x), probe)) && !mentions(JSON.stringify(e.observe), probe))
+          out.push({ at: e.id, msg: `oracle.probe「${probe.slice(0, 30)}」没出现在通往这条断言的任何一步里：这个值没人真的填过` });
+        const valid = String(e.oracle?.valid ?? '');
+        if (!valid.length) out.push({ at: e.id, msg: '没写 oracle.valid（紧挨着边界、该被收下的值；只测越界一侧，写严了的规则查不出来）' });
+        else if (!allNodes(c.tree).some(x => mentions(stepText(x), valid) || (x.expect || []).some(y => mentions(JSON.stringify(y.observe || {}), valid))))
+          out.push({ at: e.id, msg: `oracle.valid「${valid.slice(0, 30)}」没出现在这条用例的任何一步里：合法一侧没人真的填过` });
+      }
+      return out;
+    } },
   { id: 'Q20', level: 'block', title: '不在界面上验的断言要写清为什么',
     why: '像 QA 一样，断言默认在界面上验：读到结论那一刻的 app 截图人一眼能看懂、也难伪造。日志 / 诊断命令 / 调试器只在界面上确实看不到时才用，评审时要让 owner 看到理由',
     fix: 'via 写 log / diag / debugger / cli 之一，why_not_ui 写界面上为什么看不到（先找过 app 自带的调试页）；能在界面上验的就别写 via',
     check: ({ c }) => expects(c).flatMap(({ e }) => !e.via ? []
       : !VIAS.includes(e.via) ? [{ at: e.id, msg: `via 只能是 ${VIAS.join(' / ')}` }]
       : e.via !== 'ui' && !String(e.why_not_ui || '').trim() ? [{ at: e.id, msg: `写了 via=${e.via}，没写 why_not_ui（为什么界面上看不到）` }] : []) },
+
+  { id: 'Q48', level: 'block', since: '2026-12-10', title: '外挂观测（运行时注入探针）只给明确要求的用例用',
+    why: '外挂观测把探针挂进被测进程：不改安装包，但会改变进程本身（钩子顺序、时序、反调试的反应）。默认用例不基于它写；确实只有它能看到时，要有人明确要求，并带一条走同一通道的阳性对照，结论只在同一次会话里成立',
+    fix: '先找界面 / 日志 / 诊断口的读法；确实看不到、且有人明确要求时，用例顶层写 sidecar: { tool, requested_by, quote（要求方原话）, why（为什么别的通道看不到）, positive_control（阳性对照断言 id，via 也是 sidecar）}，断言写 via: sidecar',
+    check: ({ c }) => sidecarCaseIssues(c, expects(c).map(({ e }) => e)) },
 
   { id: 'Q21', level: 'block', since: '2026-11-06', title: '界面上验的断言要用界面通道读',
     why: '只有界面通道（exec=ui / web 的配方）会在读到值的那一刻截图；用诊断 / 日志配方读，observe 重跑多少次都补不上那张图，结论一直是「证据不全」',
@@ -112,7 +193,7 @@ export const RULES = [
         for (const x of [].concat(e.claims_off || [])) {
           const w = typeof x === 'string' ? x : x?.word;
           if (!w || typeof x === 'string' || !String(x.why || '').trim()) out.push({ at: e.id, msg: `claims_off 的「${w || '?'}」没写 why（这个词在这条断言里为什么不是效果）` });
-          else if (!effectClaims(e.assert, words.filter(x2 => x2.word === w)).length) out.push({ at: e.id, msg: `claims_off 的「${w}」在断言原文里没被认成效果，这一项多余，删掉` });
+          else if (!effectClaims(e.assert, words).some(m => m.word === w || String(m.at).toLowerCase() === w.toLowerCase())) out.push({ at: e.id, msg: `claims_off 的「${w}」在断言原文里没被认成效果，这一项多余，删掉` });
         }
         if (e.judge === 'human' || !e.observe) continue;
         const msgs = new Set();
@@ -348,7 +429,7 @@ export const RULES = [
   { id: 'Q14', level: 'warn', title: '硬预期值要有出处',
     why: '设计期写下的数，执行时实际是另一个数；没有出处就分不清是被测错了还是预期写错了',
     fix: '在断言上写 source：契约、基线读回、还是谁拍板的',
-    check: ({ c }) => expects(c).filter(({ e }) => /(=|为|是|共|有)\s*\d{2,}/.test(e.assert || '') && !e.source && !e.observe?.why)
+    check: ({ c }) => expects(c).filter(({ e }) => /(=|为|是|共|有)\s*\d{2,}/.test(e.assert || '') && !e.source && !e.oracle?.cite && !e.observe?.why)
       .map(({ e }) => ({ at: e.id, msg: `断言里有硬数值「${String(e.assert).match(/(=|为|是|共|有)\s*\d{2,}/)[0]}」，没有出处` })) },
   { id: 'Q15', level: 'block', since: '2026-10-29', title: '同平台有多个被测 App 时要写在哪个 App 上跑',
     why: '不写 host，只在某个 App 上成立的做法、它的包名和构建都取不到，只能用与 App 无关的通用做法；「这个 App 上没有」的结论也分不清是被测物的行为还是这个 App 的特性',
@@ -393,7 +474,7 @@ export const RULES = [
     fix: `assert 只留一句人话（${ASSERT_MAX} 字内、最多点一个被测对象的名字、不换行）；读数位置和依据写进 detail，修订记录写进 history（[{ at, text }]），观测规格照旧写 observe`,
     check: ({ c }) => expects(c).flatMap(({ e }) => {
       const a = String(e.assert || ''), why = [];
-      if (a.length > ASSERT_MAX) why.push(`${a.length} 字`);
+      if (textSize(a) > ASSERT_MAX) why.push(`${textSize(a)} 字`);
       if (/\n/.test(a.trim())) why.push('分了好几段');
       const ct = codeTokens(a); if (ct.length > 1) why.push(`有 ${ct.length} 个代码名（${ct.slice(0, 3).join('、')}${ct.length > 3 ? '…' : ''}）`);
       return why.length ? [{ at: e.id, msg: `断言不是一句话：${why.join('，')}` }] : [];
@@ -420,7 +501,7 @@ export const RULES = [
         out.push({ at: '结论树', msg: `顶层平铺了 ${c.claims.length} 条主张，没有分层` });
       walkClaims(c.claims, ({ cl, path }) => {
         const t = String(cl.text || ''), why = [];
-        if (t.length > CLAIM_MAX) why.push(`${t.length} 字`);
+        if (textSize(t) > CLAIM_MAX) why.push(`${textSize(t)} 字`);
         // 和断言同一口径：点一个被测对象的名字可以，多了就是在讲实现
         if (codeTokens(t).length > 1) why.push(`有 ${codeTokens(t).length} 个代码名（${codeTokens(t).slice(0, 2).join('、')}）`);
         if (/[①②③]|^\s*\d+[.、)]/.test(t)) why.push('写成了步骤');
@@ -437,7 +518,7 @@ export const RULES = [
     fix: `op 只写这一步做什么（${STEP_MAX} 字内，一个动作）；几个动作拆成几个节点；要填的值写进 params（{ 名: 值 }）；为什么这么做写进 note；常用的一串步骤登记成操作（ops set … --steps …），节点挂 op_id`,
     check: ({ c }) => { const out = []; walkSteps(c.tree, ({ id, n }) => {
       const t = String(n.op || ''), why = [];
-      if (t.length > STEP_MAX) why.push(`${t.length} 字`);
+      if (textSize(t) > STEP_MAX) why.push(`${textSize(t)} 字`);
       if (MULTI_ACTION.test(t)) why.push('连着写了几个动作');
       if (why.length) out.push({ at: id, msg: `「${t.slice(0, 24)}…」${why.join('，')}` });
     }); return out; } },

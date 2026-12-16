@@ -8,9 +8,9 @@
 import { parseUiDump, readPool } from './screen-read.mjs';
 import { judgeParallel } from './parallel.mjs';
 import { dropSplashIfPageIsUp } from './android-splash.mjs';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync, appendFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync, appendFileSync, renameSync } from 'node:fs';
 import { spawnSync, execSync } from 'node:child_process';
-import { join, dirname, resolve, sep, basename } from 'node:path';
+import { join, dirname, resolve, sep, basename, isAbsolute, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 // 证据有效性机制（record 当下校验 / 逐份复核 / observe 机判）—— 见 evidence-gate.mjs 头注释
@@ -20,7 +20,7 @@ import { checkAtRecord, addPending, reviewItems, reviewGaps, applyReview, review
          apparatusHits, logApparatus } from './evidence-gate.mjs';
 // 流水线闸（用例评审 / 阻塞当场上报 / 报告只讲过与不过）—— 见 plan-gate.mjs 头注释
 import { surfacesOfCase, loadPlan, savePlan, planPath, planCases, gateRun, checkPlan, caseFingerprints, driftedCases, approvedCases, planDelta, caseEdits, saveSnapshots, judgeSpec, judgedByCurrent,
-         raiseBlocker, readBlockers, writeBlockers, inheritAnswers, unreportedFor, closeBlockersFor, scopeFingerprint,
+         raiseBlocker, readBlockers, writeBlockers, inheritAnswers, unreportedFor, closeBlockersFor, scopeFingerprint, planFingerprint,
          UNCOVERED_DISPOSITIONS, normalizeUncovered, uncoveredState } from './plan-gate.mjs';
 // 平台适用性（声明 + 按操作库算）与需求登记表（需求↔用例的关系只在评审单里）
 import { runAction } from './settings.mjs';
@@ -33,6 +33,8 @@ import * as CR from './case-review.mjs';
 import * as AG from './ask-gate.mjs';
 import { caseClarity, executedSince, CLARITY_LABEL, commandOf, CONCRETE_STEP, STRUCT_IN_TEXT, emptySlots, expandHuman, expandRefs, fillHuman } from './clarity.mjs';
 import { stepCandidates } from './step-consult.mjs';
+import { archiveManifest, commitArchiveManifest } from './store/db.mjs';
+import * as ARCH from './archive.mjs';
 import { saveReviewCard, getReviewCard, saveReviewItems, latestReviewItems, listCanaries, addCanary, getMeta, setMeta, waitPidFile } from './store/db.mjs';
 import { loadConfigSets, writeConfigSet, removeConfigSet, effectiveConfig, configDiff, ITEM_KINDS } from './configsets.mjs';
 import { evaluate as qualityOf, formatFindings, standardSummary, QUESTIONS, checkCase, splitAssert, RULES as QRULES } from './case-quality.mjs';
@@ -49,19 +51,21 @@ import { setProjectJargon, jargonHits } from './jargon.mjs';
 import { imageKind, ASSERT_IMAGE_KINDS, appShotsIn, setCardMarkers, assertionGaps, GAP_TEXT, reviewClaims, staticOnlyRun, viaOf, nonUiRead } from './evidence-gate.mjs';
 import { findingProblems, parseOption, FINDING_KINDS, OWNER_REASONS, blockerAskProblems } from './finding-quality.mjs';
 import { shotPlaybook, shotNudge } from './shot-guide.mjs';
+import { sidecarGate, resolveTarget, serverReachable, startSession, finishSession, listSessions, observeSidecarLog, fridaBin } from './sidecar.mjs';
 import { decodePng, blankness, blankVerdict, judgeShot, BLANK_REFUSE } from './shot-check.mjs';
 import { scopesOf, validateScope, parseBuild, judge } from './version-scope.mjs';
-import { nextCards, carriedExpects } from './next.mjs';
+import { nextCards, carriedExpects, caseStages } from './next.mjs';
 import { destructiveKind, judgeDestructive, DESTRUCTIVE_KINDS } from './destructive.mjs';
 import { buildContext, formatContext } from './context.mjs';
 import { allEntries as allKnowledge } from './knowledge.mjs';
 import { consultFor } from './evidence-consult.mjs';
-import { formatCards, deviceCard as cardDevice, deviceAttentionCard as cardDeviceAttention, deviceNeededCard as cardDeviceNeeded,
+import { formatCards, deviceCard as cardDevice, deviceAttentionCard as cardDeviceAttention, deviceNeededCard as cardDeviceNeeded, deviceWaitCard as cardDeviceWait, doableCards,
          expectCard, stepCard, shotCard, shotSummary, findingStateCard, planStateCard, blockerStateCard, reportCard, reviewPackCard,
          reviewDueCard, rejectedCard } from './cards.mjs';
 import { findDef, unknownFlags, pageText, pageList, COMMANDS as PROTO_COMMANDS } from './protocol.mjs';
 import { format } from 'node:util';
 import * as SCOPE from './scope.mjs';
+import * as PROPS from './props.mjs';
 import * as RK from './research-knowledge.mjs';
 import { addConfig, removeConfig } from './config-edit.mjs';
 import { loadRounds, saveRounds, repoSnapshot, changedFiles, deriveHistory, resolveState, demandRecords, roundMembers, recordTime } from './rounds.mjs';
@@ -116,13 +120,16 @@ function parseArgs(argv) {
 class Refused extends Error {}
 let JSON_MODE = false;
 const die = m => { if (JSON_MODE) throw new Refused(m); console.error('acceptkit: ' + m); process.exit(1); };
+// 参数里有 U+FFFD = 调用方传进来时文字已经坏了，收下就会原样上看板、上平台（实测：bash 3.2 把 "$U；…" 里全角符号的首字节吞进变量名，
+// 变量内容丢了、留下两个乱码字节）。拒收并说怎么改，比事后修已批准的单子便宜
+{ const a = process.argv.slice(2).find(x => x.includes('\ufffd')); if (a) die(`参数里有乱码（\ufffd）：${a.slice(0, 60)} —— 文字在传进来之前就坏了。shell 里变量紧挨中文 / 全角符号时写成 "\${U}；…"（加花括号），或把文字写进文件再读`); }
 
 // 🔴 参数白名单：未知参数若被静默收下，命令照样报成功，而改动其实是空操作 ——
 //    **静默忽略未知参数 = 让「我以为改了」和「真的改了」看起来一模一样。** 所以一律拒绝。
 // decide 的 --by 是拍板的人；写成执行者自己就是自签（曾有执行者 decide --by executor 按默认落定）
 const SELF_DECIDER = /^\s*(executor|agent|claude|codex|assistant|bot)\b|^\s*(执行者|自己|我\s*$)/i;
 const KNOWN_FLAGS = new Set([
-  'no-code',
+  'no-code', 'no-requirement', 'requirement-file',
   'clear-params','covers','mock','scope','real-twin','waive','danger','confirm','add-node','canary-add','max','config-unset','no-config-unset','capture','remove-expect','remove-node','move-under','precondition-set','precondition-rm','how','because-from','because-step','because-input','role','demand-ref','reads','via','why-not-ui','kind','config','no-config','add-expect','assert','observe-op','checks','twin-of','steps','apply','see','say','param','op-id','to-op','human','unexecutable','item','replace','question','context','not-mine','propose','adopt','reject','repo','node','real','how','prep','catches',
   'demand','demand-title','if-due','timeout','run','session','title','case','expect','status','actual','actual-file',
   'evidence','quote','reset-quotes','supersede','note','finding','step','blocked-kind','unlock','since',
@@ -891,9 +898,20 @@ function cmdTidy({ pos, opt }) {
 }
 
 // 执行缓存回放：照这条用例上次跑通的动作放一遍，放完跟基准比；差别大就作废缓存、把回放判出的结论退回待测，按正常流程重跑核对
-function cmdReplay({ pos }) {
-  const run = pos[0] || die('用法：acceptkit replay <运行>');
+function cmdReplay({ pos, opt = {} }) {
+  const run = pos[0] || die('用法：acceptkit replay <运行> [--again --why "<上次作废是工具的毛病，不是被测物变了>"]');
   if (!existsSync(resultPath(run))) die(`没有运行 ${run}`);
+  // 上次回放被工具自己的毛病打断（不是被测物变了）：放回作废的缓存、再回放一次。理由留档
+  if (opt.again) {
+    const why = opt.why && opt.why !== true ? String(opt.why).trim() : die('replay --again 要带 --why：说清上次作废为什么是工具的毛病');
+    const rr = loadResult(run);
+    if (!rr.replay || rr.replay.ok) die(`运行 ${run} ${rr.replay ? '上次回放是通过的' : '还没回放过'}，不用 --again`);
+    const back = RP.restoreDropped(ROOT, rr.case, run);
+    if (!back) die('找不到这次作废的缓存（或已经有新缓存了）：照 next 正常做');
+    (rr.replay_retries ||= []).push({ ...rr.replay, why_retry: why, at_retry: new Date().toISOString() });
+    delete rr.replay; saveResult(run, rr);
+    RP.logCache(ROOT, { kind: 'restored', case: rr.case, run, why, from: back });
+  }
   const r0 = loadResult(run), cache = RP.loadCache(ROOT, r0.case);
   if (!cache) die(`用例 ${r0.case} 还没有执行缓存（跑通过一次之后自动建）：照 next 正常做`);
   if (r0.replay) die(`运行 ${run} 已经回放过（${r0.replay.ok ? '通过' : '差别大，缓存已作废'}）：照 next 做`);
@@ -904,7 +922,7 @@ function cmdReplay({ pos }) {
   const res = RP.replay(ROOT, run, cache, argv => { const s = Date.now();
     const x = spawnSync(process.execPath, [process.argv[1], ...argv], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', env: { ...process.env, ACCEPTKIT_REPLAY: run } });
     console.log(`   ${x.status === 0 ? '✓' : '✗'} ${argv.join(' ').slice(0, 140)}`); if (x.status !== 0) console.log(`     ${String(x.stderr || x.stdout).trim().split('\n').slice(-3).join('\n     ')}`);
-    return { status: x.status, ms: Date.now() - s }; });
+    return { status: x.status, ms: Date.now() - s }; }, { device: r0.device?.key || r0.device?.udid || null });
   const r = loadResult(run), cmp = RP.compare(cache, res.done, r), ms = Date.now() - t0;
   r.replay = { from: cache.from_run, at: new Date().toISOString(), ms, ok: !cmp.big, reasons: cmp.reasons };
   if (cmp.big) {
@@ -1376,7 +1394,14 @@ function cmdRecord({ pos, opt: given }) {
     cur.actual = txt;
   } else if (opt.actual) cur.actual = String(opt.actual);
   if (cur.actual) cur.actual = mask(ROOT, cur.actual);   // #secret 的值不进结果文件
-  const ev = asList(opt.evidence);
+  // 证据路径按运行目录算：写成绝对路径且在运行目录里的，换成相对路径；文件不在就直说，
+  // 不然后面的原文核对只会说「没有文本证据」，看不出是路径写错了（12-08 跑分实测）
+  const ev = asList(opt.evidence).map(x => {
+    if (/^[a-z][\w-]*:(?!\/\/)/i.test(x) && !isAbsolute(x)) return x;   // api:… 这类引用不是文件
+    const rel = isAbsolute(x) && resolve(x).startsWith(runDir(run) + sep) ? resolve(x).slice(runDir(run).length + 1) : x;
+    if (!existsSync(join(runDir(run), rel))) die(`--evidence ${x} 找不到：证据路径按运行目录算（${runDir(run)}），例：evidence/读数.json。项目里别处的文件先拷进运行目录的 evidence/`);
+    return rel;
+  });
   // 🔴 图片只有两种身份能挂断言（否则会出现截图内容与断言无关的情况）：
   //   observe UI 通道产出的 ui_observe（读到值的那一刻截的）、或文字排版成的判定卡。
   //   acceptkit shot 的过程截图只证明环境与页面，挂 --step；手工 simctl/screencap 的图没有工具痕迹，不作证据。
@@ -1970,6 +1995,13 @@ function execObserveUI(recipe, params, dir, udid, ctx = {}) {
   const moved = android ? '' : resolvePort(recipe, sim, ctx);
   if (moved && moved !== String(port)) { ran.push(`（冷启后主 app 端口 ${port} → ${moved}）`); port = moved; }
   if (!android) { const bad = portNotOf(port, sim); if (bad) return { error: `读画面前：${bad}`, raw: ran.join('\n') }; }
+  // 读项全是 OCR 的（判据面是只停一两秒的提示之类）：先截图再抓层级。高负载时抓一次层级要十几秒，
+  // 先抓层级再截图，截到的已经是提示消失之后的画面（实测：提示 1.9 秒，截图落在 11 秒后）
+  const allOcr = android && (recipe.read || []).length > 0 && (recipe.read || []).every(r => r.source === 'ocr');
+  const ts0 = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
+  const tmpEarly = allOcr ? join(process.env.TMPDIR || '/tmp', `acceptkit-obs-${process.pid}-${ts0}-early.png`) : null;
+  const early = allOcr ? spawnSync('bash', ['-c', `${adb} exec-out screencap -p > ${JSON.stringify(tmpEarly)}`], { encoding: 'utf8', timeout: 30_000 }) : null;
+  if (allOcr) ran.push(`（读项全是 OCR：先截图 ${new Date().toISOString()}，再抓层级）`);
   const h = android ? androidScreen(adb) : fetchHierarchy(port);
   if (h.unknown) return { error: `导航完了但拿不到 UI 层级：${h.reason}`, raw: ran.join('\n') };
   // 抓树前后各核一次。仍有的缺口：抓树那几秒里端口换到别台又换回来，两次都核得过 —— 项目侧要靠选端口时不用会换台的通道来堵
@@ -1993,7 +2025,8 @@ function execObserveUI(recipe, params, dir, udid, ctx = {}) {
   mkdirSync(join(dir, 'shots'), { recursive: true });
   // simctl io 在 Xcode 27 上直写外接卷报 Operation not permitted：先写 $TMPDIR 再拷进运行目录（与 shot 同一处理）
   const tmpPng = join(process.env.TMPDIR || '/tmp', `acceptkit-obs-${process.pid}-${ts}.png`);
-  const shot = android ? spawnSync('bash', ['-c', `${adb} exec-out screencap -p > ${JSON.stringify(tmpPng)}`], { encoding: 'utf8', timeout: 30_000 })
+  const shot = early && early.status === 0 && existsSync(tmpEarly) ? (renameSync(tmpEarly, tmpPng), early)
+    : android ? spawnSync('bash', ['-c', `${adb} exec-out screencap -p > ${JSON.stringify(tmpPng)}`], { encoding: 'utf8', timeout: 30_000 })
     : spawnSync('xcrun', ['simctl', 'io', sim, 'screenshot', tmpPng], { encoding: 'utf8' });
   if (shot.status === 0 && existsSync(tmpPng)) { try { writeFileSync(join(dir, rel), readFileSync(tmpPng)); unlinkSync(tmpPng); } catch { /* 拷不过去下面按没截到处理 */ } }
   const ok = shot.status === 0 && existsSync(join(dir, rel)) && statSync(join(dir, rel)).size > 1024;
@@ -2128,10 +2161,13 @@ const BUILTIN_OBSERVERS = {
     } else { const tab = webTab(params, recipe, ctx); if (tab) args.push('--tab', tab); }
     if (url) args.push('--url', String(url).replace(/\{project\}/g, ROOT));   // {project} = 项目目录（本地页面用 file://{project}/…）
     if (params.wait_ms || recipe.wait_ms) args.push('--wait', String(params.wait_ms || recipe.wait_ms));
+    if (params.wait_for || recipe.wait_for) args.push('--wait-for', String(params.wait_for || recipe.wait_for));
+    if (params.reload_eval) args.push('--reload-eval', String(params.reload_eval));
+    if (params.click) args.push('--click', String(params.click), ...(params.click_eval ? ['--click-eval', String(params.click_eval)] : []));
     const r = webCli(args);
     if (!r.ok) return { error: `web 观测失败：${r.error || '未知错误'}` };
     const meta = { kind: 'ui_observe', platform: 'web', run: ctx.run, op: ctx.op, port, url: r.url, page_title: r.title,
-                   at: new Date().toISOString(), texts_read: r.value, obscuring_check: r.obscuring_check, ...(r.reveal ? { reveal: r.reveal } : {}) };
+                   at: new Date().toISOString(), texts_read: r.value, obscuring_check: r.obscuring_check, ...(r.reveal ? { reveal: r.reveal } : {}), ...(r.waited ? { waited: r.waited } : {}) };
     let shotOk = pageShot && existsSync(join(dir, rel)) && statSync(join(dir, rel)).size > 1024;
     const hints = [];
     if (!pageShot) hints.push(`（${ctx.id} 不在界面上验，没有页面结论，不出结论截图）`);
@@ -2173,6 +2209,8 @@ const BUILTIN_OBSERVERS = {
              cmdLine: `grep -nE '${params.pattern}' ${params.file}（run 目录内）` };
   },
   // 读 run 目录里的 JSON 产物（例：注入器的结果文件），按 pick 判逐条用例
+  // 外挂观测会话（acceptkit sidecar start / stop 落盘的）：只读运行目录里的会话日志与元数据，不碰设备
+  'sidecar-log': (recipe, params, dir) => observeSidecarLog(recipe, params, dir),
   'json-file': (recipe, params, dir) => {
     const f = join(dir, params.file || '');
     if (!params.file || !existsSync(f)) return { error: `JSON 文件不在 run 目录：${params.file}` };
@@ -2182,7 +2220,7 @@ const BUILTIN_OBSERVERS = {
 };
 // 证据强度（docs/architecture.md「观测降级」）：S1 被测对象主动暴露的诊断接口 / S2 日志·网络·页面·产物 / S3 截图识别 / S4 人工
 const STRENGTH_RANK = { S1: 1, S2: 2, S3: 3, S4: 4 };
-const DEFAULT_STRENGTH = { ui: 'S2', web: 'S2', 'file-grep': 'S2', 'json-file': 'S2' };
+const DEFAULT_STRENGTH = { ui: 'S2', web: 'S2', 'file-grep': 'S2', 'json-file': 'S2', 'sidecar-log': 'S2' };
 const strengthOf = (recipe) => recipe.strength || PACK.observerStrength?.[recipe.exec] || DEFAULT_STRENGTH[recipe.exec] || 'S2';
 
 function execObserve(recipe, params, dir, udid, ctx = {}) {
@@ -2926,7 +2964,7 @@ function cmdSmokeEnv({ pos, opt }) {
   const p = r.platform || die(`${run} 还没定平台`);
   const spec = smokeSpec(CFG, p) || {};
   const env = spec.env || {};
-  const checks = hostChecks({ maxSwapPct: env.max_swap_pct ?? 80, maxLoadPerCore: env.max_load_per_core ?? 1.5 });
+  const checks = hostChecks({ maxSwapPct: env.max_swap_pct ?? 80, maxLoadPerCore: env.max_load_per_core ?? 1.5, platform: p, freeSims: env.free_sims_per_platform ?? undefined });
   if (p === 'android') {
     const addr = runDeviceAddress(run, opt) || die(`${run} 还没有设备：先 acceptkit device acquire --run ${run}`);
     const pkg = appOf('android', { run }).package || die('宿主没登记 Android 包名：acceptkit host add <宿主> --platform android --package <包名>');
@@ -2950,7 +2988,9 @@ function cmdSmokeEnv({ pos, opt }) {
   mkdirSync(join(runDir(run), 'evidence'), { recursive: true });
   writeFileSync(join(runDir(run), rel), JSON.stringify({ at: new Date().toISOString(), platform: p, checks }, null, 2) + '\n');
   const r2 = loadResult(run);
-  r2.smoke_env = { at: new Date().toISOString(), evidence: rel, checks: checks.map(({ id, title, ok, why }) => ({ id, title, ok, ...(why ? { why } : {}) })) };
+  // 比对通过的本地包哈希记进运行：对接方要拿它对上「实际测的是哪个包」，不用再去翻证据文件
+  const pkgOk = checks.find(c => c.id === 'pkg_sha' && c.ok === true), pkgSha = pkgOk ? (String(pkgOk.reading || '').match(/local .* sha256=([0-9a-f]{64})/) || [])[1] || null : null;
+  r2.smoke_env = { at: new Date().toISOString(), evidence: rel, checks: checks.map(({ id, title, ok, why }) => ({ id, title, ok, ...(why ? { why } : {}) })), ...(pkgSha ? { pkg_sha256: pkgSha } : {}) };
   saveResult(run, r2);
   const bad = checks.filter(c => c.ok !== true);
   const ret = { kind: 'smoke_env', run, ok: !bad.length, checks, evidence: rel };
@@ -3319,7 +3359,8 @@ function loadLeases() { return dbLoadLeases(ROOT); }
 function saveLeases(m) { try { dbSaveLeases(ROOT, m); } catch (e) { if (e instanceof LeaseConflict) die(e.message); throw e; } syncNames(m); }
 // 占用一变就把 iOS 模拟器名对齐（窗口标题 = 设备名）：谁占着、给哪个需求跑，看窗口就知道。
 // 项目扩展自己给设备快照（测试注入）时不碰真机名字
-const leaseDemand = run => { try { const d = loadResult(run).demand; return d ? { id: d.id || d, title: d.title || demandTitleOf(d.id || d) } : null; } catch { return null; } };
+// 占用可能挂在还没落盘 result.json 的运行上（spike、刚建的运行）；loadResult 的 die 在非 --json 下直接退出、catch 接不住，先判存在
+const leaseDemand = run => { if (!existsSync(resultPath(run))) return null; try { const d = loadResult(run).demand; return d ? { id: d.id || d, title: d.title || demandTitleOf(d.id || d) } : null; } catch { return null; } };
 function demandTitleOf(id) { try { return loadDemands(ROOT).get(id)?.title || ''; } catch { return ''; } }
 function syncNames(m) { if (PACK.listDevices || process.platform !== 'darwin' || process.env.ACCEPTKIT_NO_DEVICE_NAMES) return; try { syncIosNames(m, leaseDemand); } catch { /* 改不了名不影响占用本身 */ } }
 const leaseAgeH = l => (Date.now() - Date.parse(l.heartbeat || l.since)) / 3600e3;
@@ -3717,6 +3758,90 @@ function cmdAdb({ pos, opt }) {
   const q = spawnSync(ANDROID.adbBin(), ['-s', addr, ...args], { stdio: 'inherit' });
   process.exitCode = q.status ?? 1;
 }
+/**
+ * acceptkit sidecar：外挂观测（运行时把探针挂进被测进程，不改安装包；目前用 frida）。
+ * 只给声明了 sidecar 的用例的运行开（core/sidecar.mjs 的 Q48 / sidecarGate），设备必须是这个运行占着的。
+ *   server --run R --binary <frida-server>   Android：adb root、推送并启动 frida-server（只认 userdebug / eng 设备）
+ *   start  --run R --id I --script <探针> --seconds N   后台开一次会话，原始输出与元数据落进 evidence/sidecar/
+ *   stop   --run R --id I [--now] [--wait S]   收尾：剥颜色码、写会话头（工具版本、pid、脚本指纹、起止、是否中途断开）
+ *   status --run R                          列出这个运行的会话
+ * 判定由 observe 的 sidecar-log 执行器读落盘结果做，执行者不手抄读数。
+ */
+function cmdSidecar({ pos, opt }) {
+  const sub = pos[0] || 'status';
+  const run = opt.run ? String(opt.run) : die('用法：acceptkit sidecar server|start|stop|status --run <运行> …');
+  const r = loadResult(run);
+  const dir = runDir(run);
+  if (sub === 'status') {
+    const ss = listSessions(dir);
+    if (!ss.length) return console.log(`运行 ${run} 还没有外挂观测会话`);
+    for (const m of ss) console.log(`· ${m.id}  ${m.state}  pid=${m.pid}  ${m.started_at} → ${m.ended_at || '（进行中）'}  ${m.state === 'done' ? `attached=${m.attached} detached=${m.detached}` : ''}  ${m.log}`);
+    return;
+  }
+  if (sub === 'stop') {
+    const id = String(opt.id || die('stop 要 --id <会话名>'));
+    const x = finishSession({ runDir: dir, id, now: !!opt.now, waitMs: Number(opt.wait || 0) * 1000 });
+    if (x.error) die(x.error);
+    const m = x.meta;
+    console.log(`${m.detached || m.script_error ? '⚠️' : '✅'} 会话 ${id} 收尾：attached=${m.attached} detached=${m.detached} exited_cleanly=${m.exited_cleanly}${m.script_error ? ` 脚本报错：${m.script_error}` : ''}\n   日志 ${m.log}（判定用 observe：exec=sidecar-log, params.session=${id}）`);
+    return;
+  }
+  // server / start 要动设备：先核对用例声明与占用
+  const c = loadCase(r.case_ref || r.case);
+  const gate = sidecarGate(c, allExpects(c));
+  if (gate) die(gate);
+  const key = r.device?.key || die(`运行 ${run} 还没占设备：acceptkit device acquire --run ${run}`);
+  const [, l] = findLease(loadLeases(), key);
+  if (!l || l.run !== run) die(`${key} 不在运行 ${run} 名下：acceptkit device acquire --run ${run}`);
+  if (l.session && hostSession() && l.session !== hostSession()) die(`${key} 被另一个会话占着（运行 ${run}）：在本会话里接手先 acceptkit device acquire --run ${run}`);
+  const plat = platformOfUdid(key);
+  const host = hostOfCase(c, plat);
+  const app = hostApp(CFG, host, plat);
+  const bundle = String(opt.bundle || app.bundle || app.package || die(`宿主 ${host || '?'} 没登记 ${plat} 的包名：传 --bundle`));
+  const addr = plat === 'android' ? liveAddress(run, r) : key;
+  // 白名单里这台设备声明了 profile.frida_remote（host:port）：frida 走这个 TCP 端点，不走 adb 设备通道
+  const fridaRemote = DEVICE_ALLOW.find(a => deviceAliases(key).includes(a.value) || deviceAliases(addr).includes(a.value))?.profile?.frida_remote || null;
+  const reach = () => serverReachable(addr, undefined, fridaRemote);
+  touchLease(key, run);
+  if (sub === 'server') {
+    if (plat !== 'android') die('server 只用于 Android（iOS 模拟器直接附加本机进程，不需要 server）');
+    const bin = String(opt.binary || die('server 要 --binary <frida-server 可执行文件>（版本要和本机 frida 客户端一致）'));
+    if (!existsSync(bin)) die(`没有这个文件：${bin}`);
+    const adb = (...a) => spawnSync(ANDROID.adbBin(), ['-s', addr, ...a], { encoding: 'utf8', timeout: 120_000 });
+    const type = (adb('shell', 'getprop', 'ro.build.type').stdout || '').trim();
+    if (!['userdebug', 'eng'].includes(type)) die(`${key} 的 ro.build.type=${type || '?'}：拿不到 root，起不了 frida-server（换 userdebug / eng 镜像的设备）`);
+    logDeviceOp({ run, device: key, address: addr, args: 'root; push frida-server; start', via: 'acceptkit sidecar server' });
+    adb('root'); spawnSync(ANDROID.adbBin(), ['-s', addr, 'wait-for-device'], { timeout: 120_000 });
+    // 已经在跑、且设备上的文件就是这一份（sha256 一致）：直接复用。在跑的 server 占着文件，再推会失败（Text file busy）
+    if (!reach()) {
+      const local = createHash('sha256').update(readFileSync(bin)).digest('hex');
+      const remote = ((adb('shell', 'sha256sum', '/data/local/tmp/frida-server').stdout || '').trim().split(/\s+/)[0] || '');
+      if (remote === local) { console.log(`✅ ${key} 上 frida-server 已在跑，文件与 ${basename(bin)} 一致（sha256 ${local.slice(0, 12)}），复用`); return; }
+      die(`${key} 上已有一个 frida-server 在跑，但设备上的文件和 ${basename(bin)} 不一致（${remote.slice(0, 12) || '读不到'} ≠ ${local.slice(0, 12)}）：先停掉它（adb shell pkill frida-server）再起`);
+    }
+    const push = adb('push', bin, '/data/local/tmp/frida-server');
+    if (push.status !== 0) die(`推送失败：${(push.stderr || push.stdout).trim().slice(0, 300)}`);
+    adb('shell', 'chmod', '755', '/data/local/tmp/frida-server');
+    if (reach()) adb('shell', '/data/local/tmp/frida-server', '-D');
+    let err = null; for (let i = 0; i < 10 && (err = reach()); i++) spawnSync('sleep', ['1']);
+    if (err) die(`frida-server 起了但连不上：${err}`);
+    console.log(`✅ ${key} 上 frida-server 就绪（frida-ps -D ${addr} 能列进程）`);
+    return;
+  }
+  if (sub === 'start') {
+    const id = String(opt.id || die('start 要 --id <会话名>（小写字母、数字、连字符）'));
+    const script = String(opt.script || die('start 要 --script <探针脚本，相对项目目录>'));
+    if (plat === 'android') { const err = reach(); if (err) die(`连不上 ${key} 上的 frida-server（${err}）：先 acceptkit sidecar server --run ${run} --binary <frida-server>`); }
+    const target = resolveTarget({ platform: plat, udid: key, address: addr, bundle, adbBin: ANDROID.adbBin(), fridaRemote });
+    if (target.error) die(target.error);
+    logDeviceOp({ run, device: key, address: addr, args: `sidecar attach pid=${target.pid} script=${script}`, via: 'acceptkit sidecar start' });
+    const x = startSession({ runDir: dir, id, script, seconds: opt.seconds || 60, target, platform: plat, device: key, bundle, projectRoot: ROOT });
+    if (x.error) die(x.error);
+    console.log(`▶ 会话 ${id} 已开：${bundle} pid=${target.pid}，${x.meta.planned_seconds} 秒后自动结束（frida ${x.meta.tool_version}）\n   期间做你的操作；结束后 acceptkit sidecar stop --run ${run} --id ${id}`);
+    return;
+  }
+  die(`sidecar 没有子命令 ${sub}：server / start / stop / status`);
+}
 /** 动设备的命令记账（全机一本：~/.config/acceptkit/device-ops.jsonl）：没登记的装包被发现时，能查出是哪个会话、哪个运行干的 */
 function logDeviceOp(x) {
   try { const f = join(dirname(USER_CONFIG), 'device-ops.jsonl'); mkdirSync(dirname(f), { recursive: true });
@@ -3860,9 +3985,10 @@ function cmdDeviceAcquire({ opt }) {
     const wait = cands.filter(c => c.waiting);
     if (wait.length) {
       rec.how = `现在没有能用的，但 ${wait.map(c => `${c.key}（${c.reasons.join('；')}）`).join('、')} 只是暂时用不了：`
-        + `等占着的 run 放出来，再 acceptkit device acquire --run ${run}`;
+        + `等占着的 run 放出来，acceptkit wait 会替这个运行接着 acquire`;
+      rec.waiting = wait.map(c => c.key);
       save();
-      return out(cardDeviceNeeded(run, rec.how));
+      return out(cardDeviceWait(run, rec.waiting, rec.how));
     }
     rec.ask = `运行 ${run} 要一台 ${plats.join(' 或 ')} 设备${Object.keys(need).length ? `（要求 ${fmtNeed(need)}）` : ''}${wantHost.length ? `，装着 ${wantHost.join('/')}` : ''}，现有的都不能用${cands.length ? `（${cands.length} 台，原因见下）` : ''}。`
       + `要新建一台这样的设备并加进白名单，还是告诉我可以放行哪一台？`
@@ -4223,9 +4349,10 @@ function detectObscuringAndroid(adb, pkg) {
 // 读不到就如实返回 unknown，由 shot 提醒执行者自己看图，不当成「画面干净」。
 function androidScreen(adb) {
   let xml = '';
-  // 画面还在动画时常报 null root node，隔一秒再试一次
+  // 画面还在动画时常报 null root node，隔一秒再试一次。
+  // 宿主机负载高时一次 dump 要 15 秒上下（实测），设备端每次给 20 秒，本机总共 50 秒。
   const f = '/sdcard/acceptkit-ui.xml';
-  try { xml = execSync(`${adb} shell 'for i in 1 2; do timeout 8 uiautomator dump ${f} >/dev/null 2>&1; [ -s ${f} ] && break; sleep 1; done; cat ${f} 2>/dev/null; rm -f ${f}'`, { encoding: 'utf8', timeout: 25000 }); }
+  try { xml = execSync(`${adb} shell 'rm -f ${f}; for i in 1 2; do timeout 20 uiautomator dump ${f} >/dev/null 2>&1; [ -s ${f} ] && break; sleep 1; done; cat ${f} 2>/dev/null; rm -f ${f}'`, { encoding: 'utf8', timeout: 50000 }); }
   catch { return { unknown: true, reason: 'uiautomator dump 超时或失败' }; }
   if (!xml.includes('<node')) return { unknown: true, reason: 'uiautomator dump 没有返回画面层级' };
   return { nodes: parseUiDump(xml) };
@@ -4234,7 +4361,9 @@ function androidScreen(adb) {
 
 function detectFocusAndroid(adb, pkg) {
   let out = '';
-  try { out = execSync(`${adb} shell dumpsys window 2>/dev/null | grep -E "mCurrentFocus|mFocusedApp"`, { encoding: 'utf8' }); } catch {}
+  // 只读 displays 段：整份 dumpsys window 开头的「LAST ANR」段里存着 ANR 那一刻的旧画面（含旧的 mCurrentFocus），
+  // 设备 ANR 过一次之后取第一行就会读到早已不在前台的窗口（实测：system_server 重启后一直报「焦点是桌面」）
+  try { out = execSync(`${adb} shell dumpsys window displays 2>/dev/null | grep -E "mCurrentFocus|mFocusedApp"`, { encoding: 'utf8' }); } catch {}
   if (!out.trim()) return { ok: false, unknown: true, reason: 'dumpsys window 没有 mCurrentFocus/mFocusedApp' };
   const hits = [];
   const focus = (out.match(/mCurrentFocus=\S*\s+\S+\s+([^}]+)}/) || [])[1] || out.trim();
@@ -4388,7 +4517,7 @@ function cmdShot({ pos, opt }) {
   // Android 与 iOS 是两套完全不同的取图与遮蔽判定；按 udid 形态分流。
   // 之前只有 iOS 分支，于是 Android 轮次永远拿不到"有效 app 截图"，闸门恒报缺口 ——
   // 一个看不见证据的闸门，训练出来的只有"学会忽略它"。
-  if (/^emulator-\d+$/.test(udid) || /^[0-9A-Za-z]+$/.test(udid) && !udid.includes('-')) {
+  if (platformOfUdid(udid) === 'android') {
     return cmdShotAndroid({ pos, opt }, run, udid);
   }
   const label = shotLabel(opt.label);
@@ -4489,6 +4618,8 @@ function planQuality(plan) {
     if (!plan.code?.none && SCOPE.codeArgs(plan.code) && !sc) errs.push(`这次有代码改动，还没研究改动：acceptkit scope ${plan.demand}${SCOPE.codeArgs(plan.code)}`);
     if (sc) { const cov = SCOPE.coverageCheck(sc, [...planCases(plan)].map(name => ({ name, c: tryLoadCase(name) })).filter(x => x.c), { sources: RK.knowledgeSources(ROOT) });
       errs.push(...cov.errs.map(e => `覆盖范围：${e}`)); warns.push(...cov.warns.map(w => `覆盖范围：${w}`)); } }
+  // 性质研究（2026-12-08 起新建的评审单）：原文里认出的每类性质要有断言认领，或写清不测的理由
+  errs.push(...PROPS.propsErrors(plan, [...planCases(plan)].map(name => ({ name, c: tryLoadCase(name) })).filter(x => x.c)).map(e => `性质：${e}`));
   for (const name of planCases(plan)) {
     const c = tryLoadCase(name);
     if (!c) continue;
@@ -4536,6 +4667,12 @@ async function cmdPlan({ pos }) {
       const repos = known.map(r => { if (!existsSync(r.path)) die(`仓不在：${r.name}=${r.path}`); const d = SCOPE.detectChange(r.path) || die(`${r.path} 不是 git 仓`); return { name: r.name, path: r.path, ...d }; });
       code = repos.some(r => r.files) ? { repos, auto: true } : { none: true, auto: true, why: repos.map(r => `${r.name} 的 ${r.branch} 相对 ${r.base_ref || '主干'} 没有提交差异`).join('；'), repos };
     } else die('这次验收对应的代码改动：给被测仓 --repo <名>=<路径>（git 仓、worktree 都行，工具自己看当前分支相对主干改了什么），或 --range <base>..<head>；确实没有代码改动的 --no-code --why "<为什么>"');
+    // 性质研究的入口在建单这一刻定：有代码改动的由 scope 研究兜底；没有代码改动的只剩需求原文能告诉我们该钉哪些性质。
+    // 以前是执行者自觉跑 props 才对账（漏了就整套不生效，看不出来）——所以没代码改动时必须交原文，或说清为什么没有
+    const reqText = opt['requirement-file'] ? (() => { const p = resolve(String(opt['requirement-file'])); if (!existsSync(p)) die(`需求原文文件不在：${p}`); return readFileSync(p, 'utf8'); })() : null;
+    const noReq = opt['no-requirement'] === true ? '' : opt['no-requirement'] ? String(opt['no-requirement']).trim() : null;
+    if (noReq !== null && noReq.length < 6) die('--no-requirement 后面写清为什么没有需求原文（例：「回归存量版本，没有新需求」「复现一个 bug」）');
+    if (code.none && reqText === null && noReq === null) die('没有代码改动的评审单要从需求原文出发：--requirement-file <需求原文>（工具从原文认出这次该钉哪些性质，见 acceptkit props --list）；确实没有原文的 --no-requirement "<为什么>"');
 
     // 防分裂强闸：默认「1 worktree（按平台）= 1 需求」，同时尊重外部知识/API（pack.resolveDemand / demandIdentity）的同需求判定。
     // 只要命中任何已有需求（含历史需求），必须经 owner 强确认（--supersedes <旧D> 或 --confirm-new-demand，配 --approved-by + --quote）才允许另起新需求。
@@ -4605,6 +4742,8 @@ async function cmdPlan({ pos }) {
              ...(opt.build ? { build: (() => { try { parseBuild(opt.build); } catch (e) { die(e.message); } return String(opt.build); })() } : {}),
              revision: 1, created_at: new Date().toISOString(), approved_by: null, approved_at: null,
              surfaces: [], not_covered: [], history: [] };
+    if (reqText !== null) { const bad = PROPS.setRequirement(plan, reqText); if (bad) die(bad); }
+    else if (noReq) plan.props = { none: { why: noReq, at: plan.created_at } };
     const f = savePlan(ROOT, plan);
     if (supersedesId) {
       const oldPlan = loadPlan(ROOT, supersedesId);
@@ -4618,6 +4757,8 @@ async function cmdPlan({ pos }) {
       const oldCases = oldPlan ? [...planCases(oldPlan)].filter(n => !tryLoadCase(n)?.retired) : [];
       console.log(`↻ 旧需求 ${supersedesId} 已关闭为「已被 ${demand} 接替」${oldCases.length ? `（旧单有 ${oldCases.length} 条未退役用例，next 会提示逐条登记 demand handover）` : ''}`);
     }
+    if (JSON_MODE) return { kind: 'plan', demand, title: plan.title, platform: plan.platform, revision: plan.revision,
+      requirement: plan.props?.requirement ? { sha: plan.props.requirement.sha, chars: plan.props.requirement.text.length } : null };
     console.log(`📝 评审单骨架 → ${f}`);
     if (idMatch.worktrees.length) console.log(`   已绑定 worktree：${idMatch.worktrees.join('、')}`);
     if (idMatch.refs.length) console.log(`   已绑定外部标识：${idMatch.refs.join('、')}`);
@@ -5131,7 +5272,8 @@ async function cmdPlan({ pos }) {
     const { errs } = checkPlan(plan, opsIndexForPlan(), knownCaseNames());
     errs.push(...planPlatformErrors(plan), ...planQuality(plan).errs);
     // 留着 not_covered 的旧单子在 checkPlan 里就是硬错，上面已拒；这里不再指向已废弃的 set-pending
-    if (errs.length) die(`评审单还有 ${errs.length} 处硬错，不能批（acceptkit plan check ${demand} 看详情）`);
+    // 拒收的话直接列出是哪几处：只说「N 处硬错」，执行者还得另跑 plan check / validate 去找（12-08 跑分反馈）
+    if (errs.length) die(`评审单还有 ${errs.length} 处硬错，不能批：\n${errs.slice(0, 8).map(e => `   · ${e}`).join('\n')}${errs.length > 8 ? `\n   …（共 ${errs.length} 处，acceptkit plan check ${demand} 看全部）` : ''}`);
     // 事前评价卡口（从库里取，现评现存）：有未处置的拦截项不批
     const ag = planAssessGate(plan, 'tool');
     if (ag.refuse) die(`评审单不能批 —— ${ag.refuse}`);
@@ -5177,7 +5319,7 @@ async function cmdPlan({ pos }) {
       const voided = [], now0 = new Map(); walk(loadCase(x.case).tree, n => { for (const e of n.expect || []) now0.set(e.id, e); });
       // 只作废按旧判法得来的：执行者常常先改判法、按新判法测过了才来记，那些结论不该白测
       for (const id of x.reset) { const v = latest.r.results?.[id]; if (!v || v.status === 'todo' || judgedByCurrent(v, now0.get(id))) continue;
-        latest.r.results[id] = { status: 'todo', actual: '', evidence: [], reset: { at: now, prev: v.status, why: `批准后改了判法或断言原文（${why}）：旧结论作废，按新判法重测` } }; voided.push(`${id}（原 ${v.status}）`); }
+        latest.r.results[id] = { status: 'todo', actual: '', evidence: [], superseded: [...(v.superseded || []), ...(v.evidence || [])], reset: { at: now, prev: v.status, why: `批准后改了判法或断言原文（${why}）：旧结论作废，按新判法重测` } }; voided.push(`${id}（原 ${v.status}）`); }
       if (voided.length) { saveResult(latest.d, latest.r); resets.push(`${x.case} 运行 ${latest.d}：${voided.join(' ')}`); }
     }
     plan.revision += 1;
@@ -5693,6 +5835,84 @@ async function cmdBatch({ pos, opt }) {
 
 // ════════════ 循环：下一步做什么 ════════════
 // 卡片是已有状态的投影，由 core/next.mjs 从磁盘算出、不存盘。评审单自检用和 plan check 同一套（含平台、用例质量）。
+const nextPlanErrors = plan => [...checkPlan(plan, opsIndexForPlan(), knownCaseNames()).errs, ...planPlatformErrors(plan), ...planQuality(plan).errs];
+
+// acceptkit export <需求> [--files] --json：一个需求此刻的全貌，给对接方一份现成的，不用各自去拼 next、运行目录和索引。
+// 只读：不写任何状态。卡片和 next --json 是同一份计算；用例阶段和看板同源（caseStages）。
+async function cmdExport({ pos, opt }) {
+  const D = String(pos[0] || die('用法：acceptkit export <需求> [--files] --json'));
+  const plan = loadPlan(ROOT, D), reg = knownDemands().get(D);
+  if (!plan && !reg) die(`没有需求 ${D}`);
+  let cards;
+  try { cards = nextCards(ROOT, D, { planErrors: nextPlanErrors }); } catch (e) { die(e.message); }
+  const stages = caseStages(ROOT, cards);
+  const runs = runsOfDemand(D).map(r => ({ id: r.id, res: safeResult(r.id) })).filter(r => r.res).sort((a, b) => a.id.localeCompare(b.id));
+  const assertOf = new Map();
+  for (const { res } of runs) if (!assertOf.has(res.case)) { const c = tryLoadCase(res.case); if (c) for (const e of allExpects(c)) assertOf.set(`${res.case}:${e.id}`, e.assert || ''); }
+  const tallyOf = res => { const t = { pass: 0, fail: 0, blocked: 0, todo: 0, skip: 0, na: 0 }; for (const v of Object.values(res.results || {})) t[t[v.status] === undefined ? 'todo' : v.status]++; return t; };
+  const envOf = res => res.smoke_env ? { ok: (res.smoke_env.checks || []).every(c => c.ok === true), pkg_sha256: res.smoke_env.pkg_sha256 || null } : null;
+  const files = [];
+  for (const { id, res } of runs) {
+    const dir = runDir(id), byPath = new Map();
+    // 一份文件可能同时是几条断言的证据：都记下（expects），expect 留第一条给只认单值的老对接方
+    for (const [eid, v] of Object.entries(res.results || {})) for (const p of [].concat(v.evidence || [])) (byPath.get(String(p)) || byPath.set(String(p), []).get(String(p))).push(eid);
+    const walk = rel => { const full = join(dir, rel); if (!existsSync(full)) return;
+      for (const n of readdirSync(full)) { const r = rel ? `${rel}/${n}` : n, st = statSync(join(dir, r));
+        if (st.isDirectory()) { walk(r); continue; }
+        if (/\.(png|jpe?g)\.json$/i.test(n)) continue;   // 截图旁的附带记录，不是证据本身
+        const kind = r === 'run.md' ? 'report' : /^shots\//.test(r) ? 'shot' : 'evidence';
+        const full2 = join(dir, r);
+        const eids = byPath.get(r) || [];
+        files.push({ path: relative(ROOT, full2), run: id, expect: eids[0] || null, ...(eids.length ? { expects: eids } : {}), kind,
+          sha256: opt.files ? createHash('sha256').update(readFileSync(full2)).digest('hex') : null, bytes: opt.files ? st.size : null }); } };
+    walk('shots'); walk('evidence'); if (existsSync(join(dir, 'run.md'))) { const st = statSync(join(dir, 'run.md'));
+      files.push({ path: relative(ROOT, join(dir, 'run.md')), run: id, expect: null, kind: 'report',
+        sha256: opt.files ? createHash('sha256').update(readFileSync(join(dir, 'run.md'))).digest('hex') : null, bytes: opt.files ? st.size : null }); }
+  }
+  return {
+    demand: { id: D, title: plan?.title || reg?.title || '', platform: plan?.platform || null, status: reg ? (reg.status || 'active') : 'active' },
+    plan: plan ? { revision: plan.revision, approved: !!plan.approved_at, approved_by: plan.approved_by || null, approved_at: plan.approved_at || null, requirement_sha: plan.props?.requirement?.sha || null } : null,
+    cards,
+    cases: plan ? [...planCases(plan)].map(name => ({ case: name, title: tryLoadCase(name)?.title || name, stage: stages.get(name)?.stage || 'done' })) : [],
+    runs: runs.map(({ id, res }) => ({ run: id, case: res.case, at: res.created_at || null, verdict: res.verdict || null, tally: tallyOf(res), env: envOf(res) })),
+    expects: runs.flatMap(({ id, res }) => Object.entries(res.results || {}).map(([eid, v]) => ({ run: id, id: eid, assert: assertOf.get(`${res.case}:${eid}`) || '', status: v.status || 'todo', actual: v.actual ?? null }))),
+    files,
+    at: new Date().toISOString(),
+  };
+}
+
+// acceptkit archive export <需求> [--after <rev>] --json：数据包（评审单 + 它点名的用例，各带原文与展示层），给对接方同步。
+// 版本号存本机数据库：清单与上一版相同沿用，不同加一（core/archive.mjs、store/db.mjs）。--after 只给相对那一版变了或新加的对象。
+async function cmdArchive({ pos, opt }) {
+  const sub = String(pos[0] || '');
+  if (sub === 'import') die('archive import 还没有：从数据包恢复到本机是阶段二的事，这一版只有 archive export');
+  if (sub !== 'export') die('用法：acceptkit archive export <需求> [--after <rev>] --json');
+  const D = String(pos[1] || die('用法：acceptkit archive export <需求> [--after <rev>] --json'));
+  const pp = planPath(ROOT, D);
+  if (!existsSync(pp)) die(`需求 ${D} 没有评审单，没有可导出的数据包`);
+  if (opt.after !== undefined && !/^\d+$/.test(String(opt.after))) die('--after 要一个版本号（非负整数）');
+  const plan = loadPlan(ROOT, D) || die(`评审单 ${pp} 读不了`);
+  let cards;
+  try { cards = nextCards(ROOT, D, { planErrors: nextPlanErrors }); } catch (e) { die(e.message); }
+  const stages = caseStages(ROOT, cards), names = [...planCases(plan)];
+  const isNew = new Set((plan.surfaces || []).flatMap(s => s.new || []));
+  const ops = loadOpsAt(ROOT), sets = loadConfigSets(ROOT);
+  const objects = [{ kind: 'plan', key: 'plan', body: readFileSync(pp, 'utf8'),
+    view: JSON.stringify(ARCH.planView(plan, { fingerprint: planFingerprint(plan, caseFingerprints(CASES, plan)), delta: planDelta(plan) })) }];
+  for (const name of names) {
+    const p = casePath(name); if (!existsSync(p)) continue;   // 评审单点名了但用例文件不在：plan check 会报，这里不造空对象
+    const body = readFileSync(p, 'utf8'); let c; try { c = JSON.parse(body); } catch { continue; }
+    objects.push({ kind: 'case', key: name, body,
+      view: JSON.stringify(ARCH.caseView(c, { ops, sets, stage: stages.get(name)?.stage || 'done', use: isNew.has(name) ? 'new' : 'reuse' })) });
+  }
+  const manifest = objects.map(o => ({ kind: o.kind, key: o.key, sha256: ARCH.objectSha(o.body, o.view) }));
+  const { rev } = commitArchiveManifest(ROOT, D, manifest);
+  const after = opt.after !== undefined ? archiveManifest(ROOT, D, Number(opt.after)) : null;   // 没有这一版：给全部
+  const out = ARCH.packArchive({ demand: D, rev, objects, after });
+  if (!JSON_MODE) console.log(`数据包 ${D} v${rev}：清单 ${out.manifest.length} 个对象，这次给出 ${out.objects.length} 个${after ? `（相对 v${opt.after}）` : ''}；加 --json 取内容`);
+  return out;
+}
+
 async function cmdNext() {
   const { pos } = parseArgs(process.argv.slice(3));
   let D = pos[0] ? String(pos[0]) : null;
@@ -5711,9 +5931,8 @@ async function cmdNext() {
       die(`用法：acceptkit next [<需求>] [--json]（省略需求时按当前 git worktree / 外部识别器自动定位，当前目录未绑定活跃需求）${hist}`);
     }
   }
-  const planErrors = plan => [...checkPlan(plan, opsIndexForPlan(), knownCaseNames()).errs, ...planPlatformErrors(plan), ...planQuality(plan).errs];
   let cards;
-  try { cards = nextCards(ROOT, String(D), { planErrors }); } catch (e) { die(e.message); }
+  try { cards = nextCards(ROOT, String(D), { planErrors: nextPlanErrors }); } catch (e) { die(e.message); }
   if (JSON_MODE) return { demand: String(D), ...(locatedBy ? { located_by: locatedBy } : {}), cards };
   if (locatedBy) console.log(`📍 自动定位需求 ${D}（${locatedBy}）`);
   const dMeta = knownDemands().get(D);
@@ -5733,7 +5952,15 @@ async function cmdWait({ pos, opt }) {
   const limit = Math.min(Number(opt.timeout) > 0 ? Number(opt.timeout) : 1800, 6 * 3600) * 1000;
   const planErrors = plan => [...checkPlan(plan, opsIndexForPlan(), knownCaseNames()).errs, ...planPlatformErrors(plan), ...planQuality(plan).errs];
   const calc = () => { try { return nextCards(ROOT, D, { planErrors }); } catch (e) { die(e.message); } };
-  const ready = cs => !cs.length || cs.some(c => c.kind !== 'attention');
+  const ready = cs => !cs.length || doableCards(cs).length > 0;
+  // 等设备的运行：每 30 秒替它 device acquire 一次（子进程，和执行者自己跑的是同一条命令、同一套调度），占上了卡片就变成能做的
+  let lastTry = 0;
+  const tryDevices = cs => { if (Date.now() - lastTry < 30000) return false; lastTry = Date.now(); let got = false;
+    for (const c of cs.filter(c => c.kind === 'device_wait')) {
+      const r = spawnSync(process.execPath, [process.argv[1], 'device', 'acquire', '--run', c.run, '--json'], { encoding: 'utf8', env: { ...process.env, ACCEPTKIT_PROJECT: ROOT } });
+      try { if (JSON.parse(r.stdout)?.kind === 'device') got = true; } catch { /* 没占上：下次再试 */ }
+    }
+    return got; };
   const asks = cs => cs.filter(c => c.kind === 'attention').map(c => c.title);
   const done = (woke, cs, extra = {}) => {
     if (!JSON_MODE) console.log((woke === 'timeout' ? '还没人答，要接着等就再跑一次 wait\n' : woke === 'replaced' ? '同一需求又起了一个 wait，这个退出\n' : '') + formatCards(D, cs));
@@ -5754,7 +5981,8 @@ async function cmdWait({ pos, opt }) {
       let mine = ''; try { mine = readFileSync(pidf, 'utf8').trim(); } catch { /* 被删：照样等 */ }
       if (mine && mine !== String(process.pid)) return done('replaced', cs);
       const now = stamp();
-      if (now === seen && Date.now() - last < 20000) continue;
+      const gotDevice = cs.some(c => c.kind === 'device_wait') && tryDevices(cs);
+      if (!gotDevice && now === seen && Date.now() - last < 20000) continue;
       seen = now; last = Date.now(); cs = calc();
       // answered 只在真有等人的事答掉了时写；只是出现了执行者能做的新卡（比如核对到期）写 ready —— 执行者别以为 owner 答了
       if (ready(cs)) { const left = new Set(asks(cs)), gone = before.filter(x => !left.has(x)); return done(gone.length ? 'answered' : 'ready', cs, gone.length ? { answered: gone } : {}); }
@@ -6007,6 +6235,31 @@ function scopeKnow(pos, opt) {
     try { if (opt.user) RK.removeUserKnowledge(id); else removeConfig(ROOT, 'research.knowledge', id); } catch (e) { die(e.message); }
     if (JSON_MODE) return { kind: 'scope_knowledge_rm', id }; console.log(`✓ 撤掉关联知识 ${id}`); return; }
   die('用法：acceptkit scope know list | add … | rm <名> [--user]');
+}
+
+// 性质研究：该钉哪些性质（core/props.mjs）。--list 看目录；登记需求原文；对账；不适用的写理由跳过
+function cmdProps({ pos, opt }) {
+  rejectUnknownFlags(opt, ['list', 'text-file', 'text', 'skip', 'unskip', 'why']);
+  if (opt.list || !pos[0]) { console.log(PROPS.formatCatalog()); if (!pos[0]) console.log('\n用法：acceptkit props <需求> [--text-file <需求原文> | --skip <性质> --why "…" | --unskip <性质>]'); return {}; }
+  const D = String(pos[0]), plan = loadPlan(ROOT, D);
+  if (!plan) die(`需求 ${D} 还没有评审单：先 acceptkit plan new ${D} …`);
+  if (opt['text-file'] || opt.text) {
+    const t = opt['text-file'] ? readFileSync(resolve(String(opt['text-file'])), 'utf8') : String(opt.text);
+    const bad = PROPS.setRequirement(plan, t); if (bad) die(bad);
+    savePlan(ROOT, plan);
+  }
+  if (opt.skip) {
+    const id = String(opt.skip), why = String(opt.why || '').trim();
+    if (!PROPS.patternById(id)) die(`性质 ${id} 不在目录里（acceptkit props --list）`);
+    if (why.length < 6) die('--why 写清为什么这次不测（例：「这个应用没有日期输入」「需求明确允许重复提交」）');
+    plan.props = { ...(plan.props || {}), skip: { ...(plan.props?.skip || {}), [id]: { why, at: new Date().toISOString() } } };
+    savePlan(ROOT, plan);
+  }
+  if (opt.unskip) { const sk = { ...(plan.props?.skip || {}) }; delete sk[String(opt.unskip)]; plan.props = { ...(plan.props || {}), skip: sk }; savePlan(ROOT, plan); }
+  const cov = PROPS.propsCoverage(plan, [...planCases(plan)].map(name => ({ name, c: tryLoadCase(name) })).filter(x => x.c));
+  console.log(PROPS.formatProps(D, plan, cov));
+  return { demand: D, requirement: cov.requirement, gaps: cov.gaps,
+    patterns: cov.rows.map(r => ({ id: r.p.id, title: r.p.title, layer: r.p.layer, bugs: r.p.bugs, n: r.p.n, probes: r.p.probes, expect: r.p.expect, from: r.p.from, covered: r.covered, skip: r.skip?.why || null })) };
 }
 
 function cmdConsult({ pos, opt }) {
@@ -6381,7 +6634,7 @@ function cmdClarify({ pos, opt }) {
     const out = save(); if (JSON_MODE) return out; console.log(`✓ ${opt.node} 的配置集：${(n.config || []).join(' ') || '（无）'}`); return;
   }
   const viaOf = () => { if (!opt.via) return null; const via = String(opt.via);
-    if (!['ui', 'log', 'diag', 'debugger', 'cli'].includes(via)) die('--via 只能是 ui / log / diag / debugger / cli');
+    if (!['ui', 'log', 'diag', 'debugger', 'cli', 'sidecar'].includes(via)) die('--via 只能是 ui / log / diag / debugger / cli / sidecar');
     if (via !== 'ui' && String(opt['why-not-ui'] || '').trim().length < 6) die('--via 不是 ui 要写 --why-not-ui：界面上为什么看不到（先找过 app 自带的调试页）');
     return via === 'ui' ? { via } : { via, why_not_ui: String(opt['why-not-ui']) }; };
   // 改一条预期自己声明的触发来源：步骤换成真实触发后，预期上残留的「注入」声明要跟着改，否则 Q32/Q33 仍按注入算
@@ -6811,13 +7064,23 @@ function fmtAssessment(a, title) {
   return L.join('\n');
 }
 // ---- 用例评审：评审包 / 提交 / 状态 ----
+const UI_NAME_CACHE = () => join(ROOT, 'state', 'cache', 'ui-names.json');
+function reviewRepos(c, demand) {
+  const Ds = demand ? [demand] : demandsOfCase(c.case);
+  return Ds.flatMap(D => loadRounds(ROOT, D)?.repos || []).filter((r, i, a) => r.path && existsSync(r.path) && a.findIndex(x => x.path === r.path) === i);
+}
+function caseUiNames(c, ops) { const platform = CR.reviewPlatform(c); return CR.walk(c).flatMap(x => TC.uiNames([x.n.op || '', ...(x.n.op_id ? expandHuman(ops, x.n.op_id, new Set(), platform) : [])])); }
+/** 一批用例的界面字先一起搜一遍进缓存：逐条搜时每条都要把大仓整个过一遍（12-07 实测批准一张 21 条的评审单 90 秒） */
+function warmUiNames(names, demand = null) {
+  const ops = loadOps(), groups = new Map();
+  for (const n of names) { const c = tryLoadCase(n); if (!c) continue; const repos = reviewRepos(c, demand), k = repos.map(r => r.path).join('\n');
+    const g = groups.get(k) || groups.set(k, { repos, names: [] }).get(k); g.names.push(...caseUiNames(c, ops)); }
+  for (const g of groups.values()) TC.uiNameStates(g.repos, g.names, UI_NAME_CACHE());
+}
 function reviewCtx(c, demand = null) {
   const ops = loadOps(), platform = CR.reviewPlatform(c);
   const sets = loadConfigSets(ROOT);
-  const Ds = demand ? [demand] : demandsOfCase(c.case);
-  const repos = Ds.flatMap(D => loadRounds(ROOT, D)?.repos || []).filter((r, i, a) => r.path && existsSync(r.path) && a.findIndex(x => x.path === r.path) === i);
-  const names = CR.walk(c).flatMap(x => TC.uiNames([x.n.op || '', ...(x.n.op_id ? expandHuman(ops, x.n.op_id, new Set(), platform) : [])]));
-  const st = TC.uiNameStates(repos, names, join(ROOT, 'state', 'cache', 'ui-names.json'));
+  const st = TC.uiNameStates(reviewRepos(c, demand), caseUiNames(c, ops), UI_NAME_CACHE());
   const inputs = new Map(caseInputs(c, ops, sets).map(x => [x.id, x.from]));
   const surfaces = surfacesOfCase(ROOT, c.case);
   return { ops, platform, sets, nameState: n => st.get(n) || 'unknown', dupOf: dupIndex(c.case), inputs, surfaces };
@@ -6851,6 +7114,7 @@ function addBecauseFacts(cards) {
 }
 function assessPack(opt) {
   const demand = opt.plan ? String(opt.plan) : null, names = assessCasesOf(opt);
+  warmUiNames(names, demand);
   let cards = names.map(n => { const c = loadCase(n); return CR.caseCard(c, reviewCtx(c, demand)); });
   addBecauseFacts(cards);
   // --only R1,E1：只打包这几维（改了评审单上的不验登记这类不进指纹的东西，要重审的只有那一维，不用整条重来）
@@ -6997,7 +7261,8 @@ export function walkStateOf(name) {
 }
 function assessStatus(opt) {
   const demand = opt.plan ? String(opt.plan) : null;
-  const rows = assessCasesOf(opt).map(n => reviewStatusOf(n, { demand }));
+  const names = assessCasesOf(opt); warmUiNames(names, demand);
+  const rows = names.map(n => reviewStatusOf(n, { demand }));
   if (JSON_MODE) return { kind: 'review_status', demand, cases: rows.map(r => ({ case: r.case, status: r.status, counts: r.counts, low: r.items.filter(i => !['ok', 'warn'].includes(i.state)).map(({ key, dim, at, pos, state, score, reason, fix }) => ({ key, dim, at: pos || at, state, score, reason, fix })) })) };
   for (const r of rows) { console.log(`${r.status === 'pass' ? '✓' : '✗'} ${r.case}：${CR.STATUS_LABEL[r.status]}  ${Object.entries(r.counts).filter(([, v]) => v).map(([k, v]) => `${k} ${v}`).join(' · ')}`);
     for (const i of r.items.filter(x => ['low', 'ran'].includes(x.state)).slice(0, 5)) console.log(`    ${i.pos || i.at} ${CR.DIM_LABEL[i.dim]} ${i.score}：${String(i.reason || '').slice(0, 80)}${i.fix ? `\n      改：${i.fix}` : ''}`); }
@@ -7093,6 +7358,7 @@ function planAssessGate(plan, by) {
   const onboarded = loadQualityBaseline(ROOT).initialized;
   const bad = onboarded ? res.filter(a => a.gate === 'block') : [];
   // 评审门槛不看「项目接没接入质量标准」：用例被评审单引用就要评审过
+  warmUiNames([...planCases(plan)], plan.demand);
   const rv = [...planCases(plan)].filter(n => tryLoadCase(n)).map(n => reviewGate(n, { mode: 'plan', demand: plan.demand })).filter(Boolean);
   if (!onboarded && res.some(a => a.gate === 'block')) console.error(`⚠️ 事前评价有拦截项，但项目还没接入质量标准（acceptkit doctor --fix 登记基线后才拦）`);
   const refuse = !bad.length ? null : `${bad.length} 条用例的事前评价有未处置的拦截项：\n`
@@ -7102,7 +7368,7 @@ function planAssessGate(plan, by) {
   return { res, refuse: refuse2 || null };
 }
 
-const coreTable = { scope: cmdScope, assess: cmdAssess, suggest: cmdSuggest, next: cmdNext, batch: cmdBatch, wait: cmdWait, pre: cmdPre, context: cmdContext, consult: cmdConsult, configset: cmdConfigSet, ask: cmdAsk, clarify: cmdClarify, read: cmdRead, round: cmdRound, plan: cmdPlan, blockers: cmdBlockers, shot: cmdShot, device: cmdDevice, dup: dupCheck, demands: cmdDemands, demand: cmdDemand, cases: cmdCases, new: cmdNew, validate: cmdValidate, tidy: cmdTidy, replay: cmdReplay, timing: cmdTiming, tune: cmdTune, coverage: cmdCoverage, run: cmdRun, regress: cmdRegress, record: cmdRecord, report: cmdReport, bug: cmdBug, history: cmdHistory, steps: cmdSteps, gate: cmdGate, probe: cmdProbe, review: cmdReview, reviewq: cmdReviewQ, observe: cmdObserve, platform: cmdPlatform, apparatus: cmdApparatus, refile: cmdRefile, smoke: cmdSmoke, adb: cmdAdb };
+const coreTable = { export: cmdExport, archive: cmdArchive, scope: cmdScope, props: cmdProps, assess: cmdAssess, suggest: cmdSuggest, next: cmdNext, batch: cmdBatch, wait: cmdWait, pre: cmdPre, context: cmdContext, consult: cmdConsult, configset: cmdConfigSet, ask: cmdAsk, clarify: cmdClarify, read: cmdRead, round: cmdRound, plan: cmdPlan, blockers: cmdBlockers, shot: cmdShot, device: cmdDevice, dup: dupCheck, demands: cmdDemands, demand: cmdDemand, cases: cmdCases, new: cmdNew, validate: cmdValidate, tidy: cmdTidy, replay: cmdReplay, timing: cmdTiming, tune: cmdTune, coverage: cmdCoverage, run: cmdRun, regress: cmdRegress, record: cmdRecord, report: cmdReport, bug: cmdBug, history: cmdHistory, steps: cmdSteps, gate: cmdGate, probe: cmdProbe, review: cmdReview, reviewq: cmdReviewQ, observe: cmdObserve, platform: cmdPlatform, apparatus: cmdApparatus, refile: cmdRefile, smoke: cmdSmoke, adb: cmdAdb, sidecar: cmdSidecar };
 // 领域命令（项目 pack.commands）：签名 (args, HELPERS)。不允许覆盖内核命令。
 const packCommands = Object.fromEntries(Object.entries(PACK.commands || {}).filter(([k]) => !coreTable[k]).map(([k, fn]) => [k, (a) => fn(a, HELPERS)]));
 const table = { ...coreTable, ...packCommands };
@@ -7118,6 +7384,7 @@ if (!table[cmd]) {
   blockers <demand> [--raise | --ack Bn --answer .. | --resolve Bn --by-me .. | --backfill <run> | --set Bn --unlock ..]
                                           阻塞台账：record blocked 自动登记；断言后来记成 pass / fail / na 时工具自动关闭；有未上报的阻塞时 report 出不来
   demands                                 列出需求
+  archive export <demand> [--after <rev>] --json   数据包：评审单 + 它点名的用例（原文 + 展示层），给对接方同步；内容变了版本才加一
   cases [--platform ios|android|web]      用例资产：被哪些评审单引用 / 平台适用性（算出来的）/ 运行次数
   dup                                     建新用例前查重（同一对象多处覆盖 / 近似标题 / 重复断言）
   new <case> --demand <D> --surface <S> --platform ios|android|both|web   用例骨架 + 加进评审单

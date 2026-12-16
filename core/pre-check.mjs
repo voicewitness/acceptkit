@@ -107,8 +107,14 @@ function isMutatingDeviceOp(op, { sameSession, sameProject, sameRun }) {
 }
 
 /** 读取本机设备操作台账（~/.config/acceptkit/device-ops.jsonl） */
+// 看板一个面板里每个运行都要查一次污染，每次整份重读台账（12-10 实测一个面板 8s）：文件没变（大小 + 修改时间）就复用上次解析的结果
+const opsMemo = new Map();   // file → { sig, out }
 export function readDeviceOps(file = join(homedir(), '.config', 'acceptkit', 'device-ops.jsonl')) {
   if (!existsSync(file)) return [];
+  let sig = '';
+  try { const st = statSync(file); sig = `${st.size}:${st.mtimeMs}`; } catch { /* 读不到就按没缓存走 */ }
+  const hit = opsMemo.get(file);
+  if (sig && hit?.sig === sig) return hit.out;
   const out = [];
   try {
     for (const line of readFileSync(file, 'utf8').split('\n')) {
@@ -116,6 +122,7 @@ export function readDeviceOps(file = join(homedir(), '.config', 'acceptkit', 'de
       try { out.push(JSON.parse(line)); } catch { /* 跳过损坏行 */ }
     }
   } catch { /* ignore */ }
+  if (sig) opsMemo.set(file, { sig, out });
   return out;
 }
 

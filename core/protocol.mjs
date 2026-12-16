@@ -21,7 +21,7 @@ export const COMMANDS = [
       + '只剩 attention 卡片时把 question 原样交给用户，再调 wait 等他在看板上答（能放后台就放后台），然后停下；用户在聊天里回了，先照那张卡片的 on_reply 记下原话（一句话回了几张就记几张），再调 next；清单为空时报告都出完了（要出报告的会是 report_due 卡片），用 link 把报告地址给用户。别自己记「做到哪了」。',
     input_schema: obj([], { demand: DEMAND }),
     argv: 'acceptkit next [{demand}] --json',
-    returns: '{demand, cards:[卡片]}；卡片的 kind 见 cards' },
+    returns: '{demand, cards:[卡片]}；卡片的 kind 见 cards；每张带 who（owner＝要原样交给用户回答的，exec＝执行者自己做的）—— 看板「等你处理」只认它' },
 
   { name: 'wait',
     description: '只剩 attention 卡片、问题已经原样交给用户之后调：等 owner 在看板上答，答完出现你能做的卡片才返回。'
@@ -301,6 +301,48 @@ export const COMMANDS = [
     argv: 'acceptkit plan finding {demand} [--finding {finding}] [--what {what}] [--kind {kind}] [--impact {impact}] [--why {why}] [--option {option}...] [--recommend {recommend}] [--owner-reason {owner-reason}] [--decide {decide}] [--detail {detail}] [--not-mine {not-mine}] --json',
     returns: 'finding 卡片' },
 
+  { name: 'plan_new',
+    description: '建一条需求的评审单骨架。这次验收对应的代码改动三选一：--repo 给被测仓（工具自己看分支相对主干改了什么）、--range、--no-code 加 --why；没有代码改动时要交需求原文（--requirement-file）或 --no-requirement 写清为什么。'
+      + '同一 worktree / 外部标识已有需求时拒收，要 owner 强确认（--supersedes 或 --confirm-new-demand，配 --approved-by --quote）。',
+    input_schema: obj(['demand'], {
+      demand: DEMAND,
+      title: str('需求标题'),
+      platform: str('在哪一端验', { enum: ['ios', 'android', 'web'] }),
+      desc: str('补充说明'),
+      repo: list('被测仓，每项 名=路径（git 仓或 worktree）'),
+      range: str('代码改动范围 <base>..<head>'),
+      'no-code': flag('这次没有代码改动（配 --why）'),
+      why: str('配 --no-code：为什么没有代码改动；配 --confirm-new-demand：为什么必须并行新建'),
+      'requirement-file': str('需求原文文件'),
+      'no-requirement': str('没有需求原文时写清为什么'),
+      ref: list('外部标识（工单号等）'),
+      worktree: list('要绑定的 worktree 路径'),
+      supersedes: str('取代并关闭的旧需求'),
+      'confirm-new-demand': flag('保留旧需求并行新建'),
+      'approved-by': str('配 --supersedes / --confirm-new-demand：owner'),
+      by: str('同 --approved-by'),
+      quote: str('配 --supersedes / --confirm-new-demand：owner 原话'),
+      build: str('被测包 <组件>@<版本>[#<版本线>],…'),
+      force: flag('已有评审单时重建'),
+    }),
+    argv: 'acceptkit plan new {demand} [--title {title}] [--platform {platform}] [--desc {desc}] [--repo {repo}...] [--range {range}] [--no-code] [--why {why}] [--requirement-file {requirement-file}] [--no-requirement {no-requirement}] [--ref {ref}...] [--worktree {worktree}...] [--supersedes {supersedes}] [--confirm-new-demand] [--approved-by {approved-by}] [--by {by}] [--quote {quote}] [--build {build}] [--force] --json',
+    returns: '{ kind: "plan", demand, title, platform, revision, requirement: {sha, chars} | null }' },
+
+  { name: 'export',
+    description: '一个需求此刻的全貌，给对接方用：卡片（和 next --json 同一份计算，要人答的带 answer 答复项）、用例和阶段、每次运行的计数和结论、每条断言的最新结论、证据文件清单。只读，不写任何状态。'
+      + '要证据文件的 sha256 和大小加 --files（要读文件，慢一些）。',
+    input_schema: obj(['demand'], { demand: DEMAND, files: flag('带上证据文件的 sha256 和大小') }),
+    argv: 'acceptkit export {demand} [--files] --json',
+    returns: '{ demand:{id,title,platform,status}, plan:{revision,approved,approved_by,approved_at,requirement_sha}|null, cards, cases:[{case,title,stage}], runs:[{run,case,at,verdict,tally,env}], expects:[{run,id,assert,status,actual}], files:[{path,run,expect,expects?,kind,sha256,bytes}], at }' },
+
+  { name: 'archive_export',
+    description: '一个需求的数据包，给对接方同步：评审单与它点名的全部用例（新写 + 复用），每个对象带原文 body 和展示层 view（用例：阶段、断言与预期值出处、前置 / 步骤 / 预期脑图，挂了操作的步骤已展开成人看的步骤；评审单：版本、批准、内容指纹、增减、退回意见、各改动面）。'
+      + 'sha256 = sha256(body + 换行 + view)；manifest 是当前版本全部对象。版本号记在本机数据库：内容（含阶段）变了才加一，同一内容重复导出版本不变，所以每次导出都会记版本。'
+      + '要增量加 --after 上次同步到的版本：objects 只给相对那一版变了或新加的对象；那一版不存在就给全部。',
+    input_schema: obj(['demand'], { demand: DEMAND, after: int('上次同步到的版本号：只给之后变了或新加的对象') }),
+    argv: 'acceptkit archive export {demand} [--after {after}] --json',
+    returns: '{ format:"acceptkit.archive", v:1, demand, rev, objects:[{kind:"plan"|"case", key, sha256, body, view}], manifest:[{kind, key, sha256}], files:[] }' },
+
   { name: 'plan_approve',
     description: '记录用户本人批准，或记录用户明确授权范围内的执行者批准。执行者批准须附授权人、授权原话和适用范围；评审单有硬错时拒收。',
     input_schema: obj(['demand', 'by', 'quote'], {
@@ -494,6 +536,21 @@ export const COMMANDS = [
     argv: 'acceptkit scope {demand} [--range {range}] [--patch {patch}] [--repo {repo}] [--also {also}] [--skip {skip} --why {why}] [--unskip {unskip}] [--audit {audit} --q {q} [--ok] [--risk] [--case {case}] [--expect {expect}] [--defer {defer}]] [--refs-path {refs-path}] [--no-refs] [--new] [--timeout {timeout}] [--by {by}] [--limit {limit}] [--depth {depth}] [--evidence {evidence}] [--test {test}] [--chain {chain} --entry {entry} --path {path}] [--know {know}] [--no-know {no-know}] [--consult {consult}] [--var {var}] [--id {id}] [--doc {doc}] [--cmd {cmd}] [--note {note}] [--user] --json',
     returns: '--range / --patch：scope 卡片（items / prod / graph / notes / file / note；有存活调用方的删段 chains + chain_note；登记了关联知识 knowledge）；--skip：scope_skip；--chain：scope_chain；--consult：scope_consult（file / excerpt）；scope know list|add|rm：scope_knowledge*；不带：scope_coverage（errs / warns / table）' },
 
+  { name: 'props',
+    description: '性质研究：从需求原文认出这次要钉哪些性质（日期方向、不能重复、数字范围、做完计数变、显示的值对不对……），按「这类功能被做错的比例」排序，'
+      + '每类给出该去碰的输入、预期长什么样、预期值该从哪来（需求原文 / 测试者填的值 / 由输入算出 / 另一个页面 / 领域常识 / 问 owner），并对账用例里哪条断言认领了它（断言上 oracle.pattern）。'
+      + '写用例前先跑：先 --text-file 登记需求原文。没认领的补断言（真的去填越界值，判据和具体值比，写明 oracle.from 和 cite），不适用的 --skip 写理由。登记了原文的评审单，有没认领也没理由的就批不了。',
+    input_schema: obj(['demand'], {
+      demand: DEMAND,
+      'text-file': str('需求原文文件（贴完整描述，性质从原文里认）'),
+      skip: str('这次不测的性质 id（props --list 看目录）'),
+      why: str('不测的理由（配合 --skip）'),
+      unskip: str('撤回不测'),
+      list: { type: 'boolean', description: '只看性质目录（可不带需求）' },
+    }),
+    argv: 'acceptkit props {demand} [--list] [--text-file {text-file}] [--skip {skip} --why {why}] [--unskip {unskip}] --json',
+    returns: '{demand, requirement, gaps:[性质 id], patterns:[{id,title,layer,bugs,n,probes,expect,from,covered,skip}]}' },
+
   { name: 'consult',
     description: '一条断言拿不出证据（evidence_gap 缺读值截图 / 不知道去哪看，或 blocked 造不出输入）时，按通识标准问清业务知识：'
       + '判据面类别（界面 / 上报 / 网络 / 内部判定 / 配置存储 / 性能 / 对照）→ 常见取证入口和每个入口要问清的业务问题、对任何断言都成立的通识问题、'
@@ -610,7 +667,7 @@ export const COMMANDS = [
       how: str('配 --precondition-set：op:<操作 id>（能建立它的操作）或 manual（人工确认，--why 写理由）'),
       'remove-node': str('删一个空节点（它和子孙都没有预期；配 --why），例：走不到的分支'),
       'remove-expect': str('删一条断言（配 --why）；别的断言 real_twin 指向它的一并清掉，删前的样子留底'),
-      via: str('读取通道（单独配 --expect，或跟 --add-expect / --observe-op 一起）', { enum: ['ui', 'log', 'diag', 'debugger', 'cli'] }),
+      via: str('读取通道（单独配 --expect，或跟 --add-expect / --observe-op 一起）', { enum: ['ui', 'log', 'diag', 'debugger', 'cli', 'sidecar'] }),
       'why-not-ui': str('配 --via（不是 ui 时必填）：界面上为什么看不到'),
       why: str('配 --unexecutable：为什么做不了，至少 10 字；配 --executable：补了什么、现在为什么能跑'),
       fix: str('配 --unexecutable：要补什么才能跑、谁来补（owner 据此定移出还是保留）'),

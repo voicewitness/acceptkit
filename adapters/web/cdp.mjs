@@ -103,7 +103,7 @@ export function stableProfile(port, given = null, pref = null) {
   return join(homedir(), '.config', 'acceptkit', 'browser-profiles', String(port));
 }
 /** 起（或复用）一个独立用户目录的调试 Chrome。只复用「我们自己 profile 的活实例且端口活着」的情况，绝不连到别的 Chrome。 */
-export async function launchDebugChrome({ port, profile, url = 'about:blank', pref = null }) {
+export async function launchDebugChrome({ port, profile, url = 'about:blank', pref = null, headless = false }) {
   if (!port || !profile) throw new Error('launchDebugChrome 需要 port 与 profile');
   const want = stableProfile(port, profile, pref);
   if (want !== profile) {
@@ -120,7 +120,12 @@ export async function launchDebugChrome({ port, profile, url = 'about:blank', pr
   spawn(CHROME_BIN, [
     `--remote-debugging-port=${port}`, '--remote-debugging-address=127.0.0.1',
     '--remote-allow-origins=*', `--user-data-dir=${profile}`,
-    '--no-first-run', '--no-default-browser-check', url,
+    '--no-first-run', '--no-default-browser-check',
+    // 窗口被别的窗口挡住、标签页在后台时，Chrome 会停掉绘制和定时器：页面里的动画走不完、列表停在旧画面、截到白屏。
+    // 12-08 跑分实测：读到的卡片还是筛选前的、判成 fail 的是假的；执行者只好另开脚本不停截图逼它绘制
+    '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
+    // 没人看着跑（批量、跑分）用无窗口：macOS 上新起的 Chrome 会成为前台应用，抢走用户正在用的焦点
+    ...(headless ? ['--headless=new', '--window-size=1280,900'] : []), url,
   ], { detached: true, stdio: 'ignore' }).unref();
   for (let i = 0; i < 30; i++) { await sleep(500); if (await cdpAlive(port)) { touchBrowser(port, profile); return { port, reused: false }; } }
   throw new Error('调试 Chrome 没有起来');
@@ -157,7 +162,18 @@ export class Page {
   send(method, params = {}) { if (Date.now() - (this._touched || 0) > 60e3) { touchBrowser(this.port); this._touched = Date.now(); } return new Promise((res, rej) => { const id = ++this._id; this._pend.set(id, m => m.error ? rej(new Error(JSON.stringify(m.error))) : res(m.result)); this.ws.send(JSON.stringify({ id, method, params })); }); }
   async setCookies(cookies) { await this.send('Network.setCookies', { cookies: cookies.map(c => ({ name: c.name, value: c.value, domain: c.domain, path: c.path, secure: c.secure, httpOnly: c.httpOnly })) }); }
   async nav(url) { await this.send('Page.navigate', { url }); }
-  async eval(expr) { const r = await this.send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }); if (r.exceptionDetails) return { __err: JSON.stringify(r.exceptionDetails).slice(0, 300) }; return r.result.value; }
+  // 求值期间每 100ms 要一帧小截图：窗口被挡住（macOS）或标签页在后台时，Chrome 不绘制，requestAnimationFrame 不走，
+  // 列表动画停在旧画面、平滑滚动不动 —— 读到的是假状态（12-08 跑分实测：已筛选的列表读出来还是旧卡片，判成 fail 是假的）。
+  // 截图会逼它出一帧；切前台和启动参数都管不了「整个窗口被挡住」这种情况。图不落盘
+  async eval(expr) {
+    let pumping = true;
+    const pump = (async () => { while (pumping) { await this.send('Page.captureScreenshot', { format: 'jpeg', quality: 1, clip: { x: 0, y: 0, width: 8, height: 8, scale: 1 } }).catch(() => {}); await sleep(100); } })();
+    try {
+      const r = await this.send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
+      if (r.exceptionDetails) return { __err: JSON.stringify(r.exceptionDetails).slice(0, 300) };
+      return r.result.value;
+    } finally { pumping = false; await pump; }
+  }
   // 真实点击 = mouseMoved(hover) → pressed → released。缺 hover 时部分组件库的按钮不响应。
   async clickAt(x, y) { await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }); await sleep(120); await this.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 }); await this.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 }); }
   // 有些页面在窄视口下会把按钮挤出可视区不渲染，需要调宽才点得到。
@@ -179,6 +195,8 @@ export class Page {
       let in_view=null;if(found.length){const el=leafOf(found[0]);const r=el&&el.getBoundingClientRect();in_view=!!r&&r.bottom>0&&r.top<innerHeight&&r.right>0&&r.left<innerWidth}
       return {found,missing,in_view}})()`);
   }
+  // 截图前把这个标签页切到前台：后台标签页不绘制，截到的是白屏或旧画面，结论被扣住（12-08 跑分：每个运行一个标签页，同一时刻只有一个在前台）。
+  // 只在 acceptkit 起的调试浏览器里切，不碰用户自己的浏览器
   async shot(file) { const r = await this.send('Page.captureScreenshot', { format: 'png' }); writeFileSync(file, Buffer.from(r.data, 'base64')); }
   async wait(ms) { await sleep(ms); }
   close() { try { this.ws.close(); } catch {} }
@@ -186,7 +204,9 @@ export class Page {
 
 /** 页面上是否有可见的模态层（对话框 / 遮罩）。截图前查：被挡住的画面证明不了验收过程。 */
 export async function genericObscuring(page) {
-  const r = await page.eval(`(()=>{const v=e=>{const s=getComputedStyle(e);const b=e.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&+s.opacity>0.05&&b.width>40&&b.height>40;};
+  // 已关闭的对话框不算：组件库（Radix 等）关闭时先标 data-state=closed 再播退场动画，标签页在后台时动画不走，
+  // 节点会一直留在 DOM 里还「可见」（12-07 跑分实测：截图被拒、结论被扣住）
+  const r = await page.eval(`(()=>{const v=e=>{if(e.closest('[data-state=closed],[aria-hidden=true],[inert]'))return false;const s=getComputedStyle(e);const b=e.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&+s.opacity>0.05&&b.width>40&&b.height>40;};
     const hits=[...document.querySelectorAll('[role=dialog],[aria-modal=true],dialog[open]')].filter(v).map(e=>(e.innerText||'').trim().slice(0,80));
     return {hits}})()`);
   if (!r || r.__err) return { ok: false, unknown: true, reason: `检查遮蔽层失败：${r?.__err || '无返回'}` };

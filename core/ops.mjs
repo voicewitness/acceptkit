@@ -33,7 +33,8 @@ export const RECIPE_KEYS = {
   how: '怎么做（一句话）', entry: '入口（类 / 页面 / 命令）', evidence: '留下什么证据', switches: '要打开的开关（列表）',
   steps: '分步做法（列表）', caveats: '注意事项（列表）', pitfalls: '踩过的坑（列表）',
   exec: '观测执行器名（kind=observe 时内核调用）', strength: '证据强度 S1–S4', read: '读哪个诊断项', port: '端口来源',
-  url: '页面网址', tab: '页签匹配', eval: '页面内求值表达式', settle_ms: '操作后等多久再读', wait_ms: '等待上限',
+  url: '页面网址', tab: '页签匹配', eval: '页面内求值表达式', settle_ms: '操作后等多久再读', wait_ms: '等待上限', wait_for: '读之前等到页面上出现这个（CSS 选择器，或 text: 开头的一段字）', reload_eval: '读完后刷新页面再跑的一段求值，结果在 after_reload 下（验刷新后还在）',
+  click: '读完后用真实鼠标点这个元素（CSS 选择器）：剪贴板、弹窗、选文件这类脚本 .click() 不放行的动作用它', click_eval: '真实点击之后再跑的一段求值，结果在 after_click 下',
   gate: '先决条件（总闸等）', human: '这一端人看的步骤（不写用操作上的 human）', observes: '这份配方读的是哪一层（不写就用操作上的 observes）', history: '做法的演变', verified: '实测记录（什么时候、在哪跑通的）', state: '推测 / 已确认 / 已验证', source: '从哪来的',
 };
 const ABSENT_KEYS = new Set(['absent', 'blocker', 'unlock']);

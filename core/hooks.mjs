@@ -282,6 +282,12 @@ const DECIDE = {
     // 实测：执行者在聊天里问「选 1 还是 2」，没记成 finding，看板上看不到，owner 只看到一句没上下文的问话；
     // 用户早在看板上批过的事，它也不回来看，接着在聊天里再问。同一批等人的事只拦一次（told 记在绑定旁边）
     if (v.decision === 'allow' && hook.event === 'stop') {
+      // 只剩等设备（可能还有等人的）：不用记提问，起 wait 就能停 —— 设备一空 wait 替运行占上并返回
+      if (cards.some(c => c.kind === 'device_wait') && !cards.some(c => c.kind === 'attention')) {
+        if (waitAlive(b.root, b.demand) || loopBinding(b.root, `devwait:${b.key}`)) return v;
+        bindLoop(b.root, `devwait:${b.key}`, 'device');
+        return { decision: 'continue', reason: `设备都被别的验收占着，这个需求挂起等设备，不问人。停下之前起 acceptkit wait ${b.demand} --json（能后台跑就放后台）：设备一空它会替运行占上并返回，你接着测。` };
+      }
       const asks = cards.filter(c => c.kind === 'attention').map(c => c.title).sort().join('|');
       const told = loopBinding(b.root, `told:${b.key}`);
       if (told?.demand === asks) {
@@ -353,7 +359,7 @@ export async function loopCmd({ pos, opt }, P) {
     // 所以要停得写理由：用户让停就照抄原话；理由和剩下的件数记下来，看板「没人在跑」时摆给 owner
     const b = loopBinding(P.root, key);
     if (!b) return { kind: 'loop', stopped: false };
-    const left = nextCards(P.root, b.demand).filter(c => c.kind !== 'attention');
+    const left = nextCards(P.root, b.demand).filter(c => !['attention', 'device_wait'].includes(c.kind));
     const why = String(opt.why || '').trim();
     if (left.length && why.length < 6) throw new Error(`${b.demand} 还有 ${left.length} 件你能做的事（第一件：${left[0].title}），不能就这么停。`
       + `\n   接着做：acceptkit next ${b.demand} --json`

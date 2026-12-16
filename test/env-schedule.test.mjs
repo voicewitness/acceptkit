@@ -116,7 +116,7 @@ test('CLI 端到端：next 按环境批次排序并带 env_batch，batch --open 
   writeCase(mk('c-a1', { config: ['bld-a', 'sw-on'] }));
   writeCase(mk('c-b2', { config: ['bld-b', 'sw-on'] }));
 
-  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '批量排程测', '--platform', 'android');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '批量排程测', '--platform', 'android');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', 'w', '--reuse', 'c-wipe', '--risk', 'r', '--uncovered', '无');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S2', '--change', 'b1', '--reuse', 'c-b1', '--risk', 'r', '--uncovered', '无');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S3', '--change', 'a1', '--reuse', 'c-a1', '--risk', 'r', '--uncovered', '无');

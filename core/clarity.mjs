@@ -9,7 +9,10 @@ import { walkSteps } from './input-source.mjs';
 
 // 规则从这一刻起生效：之前跑过的不算「跑过还不清晰」（不然存量用例一夜之间全被卡住）
 export const CLARITY_SINCE = '2026-11-25T16:00:00Z';
-export const CONCRETE_STEP = /(点击|点按|点|长按|双击|输入|填|进入|打开|切到|切换到|滑动|滑到|返回|退出|选择|勾选|冷启动|重启|安装|卸载|运行|执行|发送|访问|登录|等待)[^。；\n]{0,12}([「『“"'‘][^」』”"'’]{1,40}[」』”"'’])|^(冷启动|等待\s*\d+\s*(s|秒|分钟)|返回桌面|杀进程)$/;
+const CONCRETE_ZH = /(点击|点按|点|长按|双击|输入|填|进入|打开|切到|切换到|滑动|滑到|返回|退出|选择|勾选|冷启动|重启|安装|卸载|运行|执行|发送|访问|登录|等待)[^。；\n]{0,12}([「『“"'‘][^」』”"'’]{1,40}[」』”"'’])|^(冷启动|等待\s*\d+\s*(s|秒|分钟)|返回桌面|杀进程)$/;
+// 英文步骤同一个形状：动作词 + 括起来的界面字（「Click 「New Set」」/ click "Save"）。12-07 跑分实测：英文用例每一步都被报「说不出在哪一页点什么」
+const CONCRETE_EN = /\b(click|tap|press|double-click|long-press|type|enter|fill( in)?|select|choose|check|uncheck|toggle|open|go to|navigate to|switch to|visit|submit|upload|drag|scroll to|hover( over)?|search( for)?|log in|sign in|wait for)\b[^.;\n]{0,40}?([「『“"'‘][^」』”"'’]{1,40}[」』”"'’])/i;
+export const CONCRETE_STEP = { test: t => CONCRETE_ZH.test(t) || CONCRETE_EN.test(t) };
 // 步骤里写着命令（反引号、adb / shell / am start …）：那是机器做法，人读不懂；进操作集，步骤只写人话
 export const RAW_COMMAND = /`[^`]{6,}`|\badb\s+(shell|install|push|pull)\b|\bam\s+start\b|\b(python3?|node|bash)\s+\S+\.(py|mjs|js|sh)\b/;
 export const STRUCT_IN_TEXT = /\{\s*"[^"]+"\s*:/;
@@ -57,10 +60,10 @@ export function lookWithoutLocator(line, params = {}, prev = '') {
   if (REF_LINE.test(l.trim()) || !LOOK.test(l) || ACT.test(l)) return null;
   // 上一步已经定位到那一行（「找到「X」这一行」），这一步说「这一行 …」：算说了看哪里
   if (/(这|该|同)一?(行|列|格|栏)/.test(l) && /(行|列|格|栏)/.test(String(prev)) && [...String(prev).matchAll(QUOTED)].length && !LOOK.test(String(prev))) return null;
-  if (FIELD.test(l.replace(/\{param\.\w+\}/g, ''))) return null;
+  if (FIELD.test(l.replace(/\{param\.[^{}\s]+\}/g, ''))) return null;
   const byVal = new Map(Object.entries(params || {}).filter(([, v]) => typeof v === 'string' && v.trim()).map(([k, v]) => [v.trim(), k]));
   const qs = [...l.matchAll(QUOTED)].map(m => m[1].trim());
-  const ent = q => { const p = /^\{param\.(\w+)\}$/.exec(q); return p ? [p[1], q] : byVal.has(q) ? [byVal.get(q), q] : null; };
+  const ent = q => { const p = /^\{param\.([^{}\s]+)\}$/.exec(q); return p ? [p[1], q] : byVal.has(q) ? [byVal.get(q), q] : null; };
   if (qs.some(q => !ent(q))) return null;
   return { entity: qs.length ? ent(qs[0]) : null };
 }
@@ -82,7 +85,7 @@ function locatorMsg(line, hit, { ops, platform, op, fromOp }) {
 
 /** 人看的步骤：{param.x} 换成这一步 / 这条观测的参数 */
 export function fillHuman(lines, params = {}) {
-  return lines.map(l => String(l).replace(/\{param\.(\w+)\}/g, (m, k) => params[k] !== undefined ? String(params[k]) : m));
+  return lines.map(l => String(l).replace(/\{param\.([^{}\s]+)\}/g, (m, k) => params[k] !== undefined ? String(params[k]) : m));
 }
 
 /** → { status: clear|unclear|unexecutable, steps: [{ at, msg }], expects: [{ at, msg }] } */

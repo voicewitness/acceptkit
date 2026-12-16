@@ -10,10 +10,10 @@
 //     所以这里把五问答全：连接 · 开机完成 · 身份 · 被测进程 · 开机多久。
 //  3. **设备不等价**。内存小 / GPU 关掉的虚拟机上，重 UI 的被测物会被软件渲染拖垮（决策为 0 + ANR 循环），
 //     那台机器「开着且空闲」却跑不了这条用例。能力读出来，选择才能被复核。
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, openSync, mkdirSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
-import { homedir } from 'node:os';
+import { homedir, loadavg, cpus } from 'node:os';
 
 const run = (bin, args, timeout = 8000) => {
   const r = spawnSync(bin, args, { encoding: 'utf8', timeout });
@@ -88,17 +88,89 @@ export function boot(ref, { timeoutMs = 180_000, place = null } = {}) {
   const e = emulatorBin();
   if (!e) return { ok: false, how: `没找到 emulator 程序：手动启动 AVD ${name}（Android Studio 设备管理器，或 emulator -avd ${name}）` };
   if (!listAvds().includes(name)) return { ok: false, how: `本机没有名为 ${name} 的 AVD：emulator -list-avds 看看有哪些` };
+  // 已经有这台的模拟器进程：连上了 adb 就等它开机，别再起第二个（第二个会撞 AVD 锁、自己挂死）；
+  // 没连上 adb 且活过了一次开机超时 = 卡死的残留（2026-12-07 实测：进程在、RSS 58MB、47 分钟没进 adb，
+  // 之后每次 acquire 都去 spawn 一个撞锁的新进程、再超时一次）。残留由工具收掉再起，不要人去关窗口
+  const stale = emulatorProcs(name);
+  if (stale.length) {
+    if (addressOf(`avd:${name}`)) return waitBoot(name, timeoutMs, null);
+    const young = stale.filter(p => p.etimeSec < timeoutMs / 1000);
+    if (young.length) return waitBoot(name, timeoutMs, null, `AVD ${name} 已经有一个模拟器进程在起（pid ${young.map(p => p.pid).join(',')}，${young[0].etimeSec} 秒）`);
+    for (const p of stale) killProc(p.pid);
+  }
+  // 内存闸：起一台要 AVD 内存 + 模拟器自身开销。可用的不够就排队，不硬起 —— 硬起的结果是这台卡在开机、已经在跑的那台也被拖慢
+  const mem = memoryPlan({ availMb: hostAvailableMb(), needMb: bootNeedMb(avdProfile(name)) });
+  if (!mem.ok) return { ok: false, queue: true, how: `排队：本机可用内存约 ${gb(mem.availMb)}，起 ${name} 要约 ${gb(mem.needMb)}（AVD ${avdProfile(name)?.ram_mb ?? '?'}M + 模拟器开销）。`
+    + `正在跑的模拟器：${emulatorProcs().map(p => `${p.avd}（${gb(p.rssMb)}）`).join('、') || '无'}。等有一台放手关机后再 acquire` };
   // 用户偏好的显示器（prefs.devices.display）：模拟器启动时读 AVD 目录里 emulator-user.ini 的 window.x / window.y 定窗口位置
   if (place) placeWindow(join(homedir(), '.android', 'avd', `${name}.avd`, 'emulator-user.ini'), place);
-  const child = spawn(e, ['-avd', name], { detached: true, stdio: 'ignore' });
-  child.unref();
+  // 模拟器自己的输出落一份：起不来时原因只在这里（窗口可能根本没出来）
+  const logDir = join(homedir(), '.config', 'acceptkit', 'emulator-logs'); mkdirSync(logDir, { recursive: true });
+  const logFile = join(logDir, `${name}.log`);
+  const start = (extra) => { const fd = openSync(logFile, 'w'); const c = spawn(e, ['-avd', name, ...BOOT_FLAGS, ...extra], { detached: true, stdio: ['ignore', fd, fd] }); c.unref(); return c.pid; };
+  const readLog = () => { try { return readFileSync(logFile, 'utf8'); } catch { return ''; } };
+  // 宿主机忙（每核负载 > 1）时少给模拟器核数：8 核模拟器在宿主机负载高时整机 ANR（system_server 也 ANR、app 主线程在跑却拿不到 CPU），
+  // -cores 4 重开后恢复（2026-11 实测；12 月冷启动又复现一次）
+  const perCore = loadavg()[0] / (cpus().length || 1);
+  const lean = perCore > 1 ? ['-cores', '4'] : [];
+  let b = waitBoot(name, timeoutMs, start(lean), lean.length ? `宿主机每核负载 ${perCore.toFixed(2)}，按 4 核起（-cores 4）` : '', () => SNAPSHOT_BROKEN.test(readLog()));
+  // 快照坏了（上次关机时被强杀，存了半截）：载入失败后模拟器会挂住不开机。冷启一次，不读快照
+  if (!b.ok && SNAPSHOT_BROKEN.test(readLog())) b = waitBoot(name, timeoutMs, start(['-no-snapshot-load', ...lean]), '快照载入失败，已改冷启动');
+  if (!b.ok) { const tail = readLog().split('\n').filter(l => /ERROR|FATAL|Failed|error/.test(l) && !/QObject/.test(l)).slice(-4).join(' | '); b.how += `。模拟器输出 ${logFile}${tail ? `，末尾报错：${tail.slice(0, 400)}` : ''}`; }
+  return b;
+}
+
+// 上次模拟器崩过，下次启动会先弹「要不要上报崩溃」的确认框，开机就停在那里等人点（2026-12-07 实测卡死 50 分钟、日志 Showing crashdialog to get consent）。
+// 无人值守启动一律不问、不上报
+export const BOOT_FLAGS = ['-crash-report-mode', 'never', '-no-metrics'];
+const gb = mb => `${(mb / 1024).toFixed(1)}G`;
+const SNAPSHOT_BROKEN = /Failed to load snapshot/;
+function waitBoot(name, timeoutMs, spawnedPid, prefix = '', abort = null) {
   const until = Date.now() + timeoutMs;
   while (Date.now() < until) {
     sleepMs(3000);
+    if (abort && abort() && !addressOf(`avd:${name}`)) { if (spawnedPid) killProc(spawnedPid); return { ok: false, how: `${prefix ? prefix + '；' : ''}AVD ${name} 启动中止` }; }
     const serial = addressOf(`avd:${name}`);
     if (serial && bootCompleted(serial)) return { ok: true, address: serial };
   }
-  return { ok: false, how: `已经启动 AVD ${name}，${Math.round(timeoutMs / 1000)} 秒内没开机完成：等它起来，或手动看看模拟器窗口` };
+  // 自己起的、到点连 adb 都没进的：收掉，不留残留给下一次 acquire 撞锁
+  const inAdb = !!addressOf(`avd:${name}`);
+  if (spawnedPid && !inAdb) killProc(spawnedPid);
+  return { ok: false, how: `${prefix ? prefix + '；' : ''}已经启动 AVD ${name}，${Math.round(timeoutMs / 1000)} 秒内没开机完成`
+    + (inAdb ? '：已连上 adb、还在开机，过会儿再 acquire' : (spawnedPid ? '，也没连上 adb：已把这次起的进程收掉，再 acquire 会重起一次；连续两次都这样就看模拟器窗口' : '')) };
+}
+
+/** 这台（或全部）AVD 的 qemu 进程：[{ pid, avd, etimeSec, rssMb }] */
+export function emulatorProcs(name = null) {
+  const r = run('ps', ['-axo', 'pid=,etime=,rss=,command='], 8000);
+  if (!r.ok) return [];
+  return r.out.split('\n').map(l => /^\s*(\d+)\s+(\S+)\s+(\d+)\s+(.*qemu-system\S*\s.*-avd\s+(\S+).*)$/.exec(l)).filter(Boolean)
+    .map(m => ({ pid: Number(m[1]), etimeSec: etimeToSec(m[2]), rssMb: Math.round(Number(m[3]) / 1024), avd: m[5] }))
+    .filter(p => !name || p.avd === name);
+}
+export function etimeToSec(t) {
+  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(String(t).trim()); if (!m) return 0;
+  return (+m[1] || 0) * 86400 + (+m[2] || 0) * 3600 + (+m[3]) * 60 + (+m[4]);
+}
+function killProc(pid) {
+  try { process.kill(pid, 'SIGTERM'); } catch { return; }
+  for (let i = 0; i < 10; i++) { sleepMs(1000); try { process.kill(pid, 0); } catch { return; } }
+  try { process.kill(pid, 'SIGKILL'); } catch { /* 已经退了 */ }
+}
+/** 本机可用内存（MB）：free + inactive + speculative + purgeable 页。读不到返回 null（闸放行，不因读不到就不起） */
+export function hostAvailableMb() {
+  const r = run('vm_stat', []);
+  if (!r.ok) return null;
+  const ps = Number(/page size of (\d+)/.exec(r.out)?.[1] || 4096);
+  const pg = k => Number(new RegExp(`Pages ${k}:\\s+(\\d+)`).exec(r.out)?.[1] || 0);
+  return Math.round((pg('free') + pg('inactive') + pg('speculative') + pg('purgeable')) * ps / 1048576);
+}
+/** 起一台要多少：AVD 内存 + 2G 模拟器开销（GPU、qemu 自身）；读不到 AVD 内存按 4G 算 */
+export const bootNeedMb = profile => (profile?.ram_mb || 4096) + 2048;
+/** 纯函数，导出给测试：可用读不到 ⇒ 放行；不够 ⇒ 排队 */
+export function memoryPlan({ availMb, needMb }) {
+  if (availMb === null || availMb === undefined) return { ok: true, availMb: null, needMb };
+  return { ok: availMb >= needMb, availMb, needMb };
 }
 
 /** 改 emulator-user.ini 里的窗口位置（其余行原样保留；文件不在就新建）。导出给测试用 */

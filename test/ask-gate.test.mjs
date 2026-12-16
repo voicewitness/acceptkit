@@ -96,3 +96,13 @@ test('L1 宿主知识包的 #executor-owns 规则与 record blocked 自解闸门
     '--actual', '后端策略配置尚未下发到灰度环境', '--unlock', '等后端下发配置');
   assert.equal(unrelated.status, 0, unrelated.stderr);
 });
+
+test('设备调度不问需求方：挑哪台、等被占的、挪用专用机、新建设备一律拒收，--not-mine 也越不过', () => {
+  const dir = proj(), plan = JSON.parse(spawnSync('cat', [join(dir, 'state/plans/D1.json')], { encoding: 'utf8' }).stdout);
+  const q = '7 条用例要一台装调试包的 Android 模拟器，现在能用的都被占着或起不来，用哪台？';
+  const r = askCheck(dir, 'D1', q, { plan, notMine: '专用机和新增设备是 owner 在白名单里定的，不是本 run 能定的' });
+  assert.equal(r.ok, false); assert.equal(r.why, 'device_schedule'); assert.match(r.msg, /device acquire/);
+  assert.equal(askCheck(dir, 'D1', '要不要新建一台 AVD 专跑本需求？', { plan }).why, 'device_schedule');
+  // 说到设备但不是调度：不归这一条，照旧走别的判法
+  assert.notEqual(askCheck(dir, 'D1', '真机上才有的指纹弹窗这次不测了，验收范围缩掉这一项行不行？', { plan }).why, 'device_schedule');
+});

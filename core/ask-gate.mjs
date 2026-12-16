@@ -7,6 +7,8 @@
 //   2. 同一件事答过（评审单里定了的 finding、答过的阻塞、答过的提问）→ 拒收，给原答复
 //   3. 通用的「执行者自己的活」：登录已登记的测试账号、本 run 占着的设备上的操作、app 自带调试页的 mock、重试 / 换取证手段、自己工具的毛病 → 拒收；
 //      执行者确认这件事真不是自己能定的，写 --not-mine 说清为什么（记下来，owner 看得到）
+//   0. 设备调度（用哪台、等被占的放手、挪用专用机、新建设备）全归 acceptkit device acquire：一律拒收，--not-mine 也越不过。
+//      起因：执行者用 --not-mine 把「7 条用例要一台模拟器，现在都被占着，用哪台？」递给了需求方；owner：「这种问题就不应该问，设备全权让 acceptkit 调度」
 //   4. 只放行四类：改产品行为或验收范围 / 动别人的资源或排期 / 对外发布或不可逆操作 / 接受风险。放行的要带上下文、选项和后果、推荐
 // 台账在项目数据目录 state/asks/<需求>.json。
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
@@ -21,6 +23,11 @@ export const EXECUTOR_OWNS = [
   { id: 'retry', match: /重试|重跑|再跑一|换(个|一种)?(方法|手段|观测|取证|读法)/, say: '重试、换取证手段是你的活：照 acceptkit next / consult 做' },
   { id: 'tool', match: /(acceptkit|工具|脚本).{0,8}(bug|坏了|报错|有问题|不好使)/i, say: '自己工具的毛病是你的活：修掉或登记成装置故障（acceptkit apparatus），不问 owner' },
 ];
+// 设备调度：说的是设备，又在问挑哪台 / 等谁放手 / 挪用或新建。需求方定不了也不该定，越不过
+const DEVICE_WORD = /模拟器|真机|设备|\bAVD\b|执行机/i;
+const SCHEDULE_WORD = /哪台|哪一台|被占|占着|占用|空出|放出|释放|起不来|开不了|新建|新增|再建|挪用|专用机|白名单|排队|等.{0,8}(跑完|结束)/;
+export const DEVICE_SCHEDULE_SAY = '设备调度归 acceptkit，不问人：acceptkit device acquire --run <运行> 会挑能用的那台；都被别的验收占着时运行挂起等设备（device_wait 卡），起 acceptkit wait <需求> --json 放后台就可以停，设备一空它替运行占上并返回、你接着测（托管时连接器也会替它占上并唤醒你）。白名单里确实没有能用的，device acquire 自己会出卡给机器的主人';
+
 // 项目知识里「不问 owner」性质的规则
 const OWNS_LINE = /#executor-owns|不问\s*owner|不要问\s*owner|不用问\s*owner|别问我|不应该问我|由执行者自己|执行者自己做/i;
 
@@ -68,6 +75,9 @@ function answered(root, D, plan, blockers) {
  * rulesOnly = 只查项目/宿主知识里的 #executor-owns 规则（供 record --status blocked 挡住已知自解路径，不误拦其它外部依赖）
  */
 export function askCheck(root, D, question, { plan = null, blockers = [], notMine = '', rulesOnly = false } = {}) {
+  // 设备调度不是需求方的事：放在最前面，--not-mine 和项目规则都不改变这一条
+  if (!rulesOnly && DEVICE_WORD.test(question) && SCHEDULE_WORD.test(question))
+    return { ok: false, why: 'device_schedule', ref: 'device-schedule', text: DEVICE_SCHEDULE_SAY, msg: DEVICE_SCHEDULE_SAY };
   const mine = String(notMine || '').trim().length >= 8;
   // 说的是一件事：重合 4 个词以上，或 3 个且占问题的三成（只重合「测试账号」这种泛词的不算 —— 要新账号和登录已有账号是两回事）
   const qn = grams(question).size || 1;

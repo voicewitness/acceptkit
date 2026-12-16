@@ -41,7 +41,7 @@ function project() {
   writeFileSync(join(dir, 'cases', 'c1.case.json'), JSON.stringify({ case: 'c1', title: '首页问候语', platform: 'ios', input: 'real',
     device_need: { ram_mb: '>=8192' }, classifications: { carrier: ['app_ui'] },
     tree: [{ op: '打开「首页」', tags: { carrier: 'app_ui' }, expect: [{ id: 'E1', assert: '首页顶部显示「你好」' }] }] }));
-  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'ios');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'ios');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   ok(dir, 'run', 'c1', '--demand', 'D1');
@@ -99,24 +99,27 @@ test('复用档被选中并占上；否决后换下一台（启动档先启动�
   assert.ok(!cs.some(c => c.kind === 'device_needed'));
 });
 
-test('唯一能用的那台被别的 run 占着：不问人，出 device_needed 写明在等谁；放出来后再 acquire 就占上', () => {
+test('唯一能用的那台被别的 run 占着：不问人，运行挂起等设备；放出来后 wait 替它占上并返回', () => {
   const { dir, run } = project();
   ok(dir, 'device', 'claim', BIG, '--run', 'other-run', '--holder', '另一轮验收');
   // 没开机的那台先被选中启动；执行者否决它，剩下的只有被占着的 BIG（和能力不够的 SMALL）
   assert.equal(json(dir, 'device', 'acquire', '--run', run).device, COLD);
   const card = json(dir, 'device', 'reject', COLD, '--run', run, '--why', '页面打不开');
-  assert.equal(card.kind, 'device_needed');
-  assert.match(card.detail.join(''), new RegExp(`${BIG}（被 run=other-run`));
+  assert.equal(card.kind, 'device_wait');
+  assert.deepEqual(card.waiting, [BIG]);
   assert.equal(heldBy(dir, run).length, 0);
   let cs = JSON.parse(ok(dir, 'next', 'D1', '--json').stdout).cards;
   assert.ok(!cs.some(c => c.kind === 'attention'), '等别的 run 放手不是人的判断');
-  assert.equal(cs[0].kind, 'device_needed');
-  assert.match(cs[0].detail.join(''), /等占着的 run 放出来/);
+  // 这个运行只剩等设备：没有设备做不了的步骤 / 断言卡，执行者可以停（停钩子放行），不会被逼着去问人
+  assert.deepEqual(cs.filter(c => c.run === run).map(c => c.kind), ['device_wait']);
+  assert.match(cs[0].detail.join(''), /被 run=other-run/);
 
   ok(dir, 'device', 'release', BIG, '--run', 'other-run');
-  assert.equal(json(dir, 'device', 'acquire', '--run', run).device, BIG);
+  const w = JSON.parse(ok(dir, 'wait', 'D1', '--timeout', '60', '--json').stdout);
+  assert.equal(w.woke, 'ready');
+  assert.ok(JSON.stringify(heldBy(dir, run)).includes(BIG), 'wait 替运行占上了 BIG');
   cs = JSON.parse(ok(dir, 'next', 'D1', '--json').stdout).cards;
-  assert.ok(!cs.some(c => c.kind === 'device_needed' || c.kind === 'attention'));
+  assert.ok(!cs.some(c => ['device_wait', 'device_needed', 'attention'].includes(c.kind)));
 });
 
 test('拒收是一句能照着改的话：缺 --run、缺 --why、已经在这台上留了证据', () => {
@@ -231,7 +234,7 @@ test('用例写 both、run 还没定平台：按需求的平台选机，Android 
   writeFileSync(join(dir, 'cases', 'c2.case.json'), JSON.stringify({ case: 'c2', title: '两端都有的上报', platform: 'both',
     classifications: { carrier: ['app_ui'] },
     tree: [{ op: '冷启动', tags: { carrier: 'app_ui' }, expect: [{ id: 'E1', assert: '上报页能看到装配耗时' }] }] }));
-  ok(dir, 'plan', 'new', 'D2', '--no-code', '--why', '夹具：没有代码改动', '--title', 'Android 链路', '--platform', 'android');
+  ok(dir, 'plan', 'new', 'D2', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', 'Android 链路', '--platform', 'android');
   ok(dir, 'plan', 'add-case', 'D2', '--surface', 'S1', '--change', '装配上报', '--reuse', 'c2', '--risk', '看不到耗时', '--uncovered', '无');
   ok(dir, 'plan', 'approve', 'D2', '--by', 'owner', '--quote', '可以');
   ok(dir, 'run', 'c2', '--demand', 'D2');

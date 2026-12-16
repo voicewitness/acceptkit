@@ -80,3 +80,11 @@ test('owner 的回答不能当「查实的事实」收口：answered 要指出�
   assert.equal(ak(dir, 'plan', 'decide', 'D1', '--finding', 'F1', '--by', 'owner', '--quote', '还是修吧').status, 0);
   assert.equal(findings(dir)[0].settled, undefined);
 });
+
+// 参数传进来时已经是乱码（bash 3.2 把 "$U；…" 里全角符号的首字节吞进变量名）：拒收，不落进评审单
+test('参数里有乱码字符：拒收并说怎么改，评审单不落这段文字', () => {
+  const dir = project();
+  const r = ak(dir, 'plan', 'new', 'DX', '--title', '��标题', '--platform', 'web');
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr + r.stdout, /乱码.*\$\{U\}/);
+});

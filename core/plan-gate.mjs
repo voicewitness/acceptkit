@@ -191,7 +191,7 @@ export function onlySplit(b, a) {
 // 判法写成人能比的一句：读到的哪个值、要它怎样。给 owner 认改动时并排摆改前 / 改后 ——
 // 只说「删了或改了 1 条判据（read.km）」他没法判断改得对不对（实测：读法换了、意思没变，owner 看不懂要认什么）
 const PRED_WORD = { eq: '是', ne: '不是', gt: '大于', gte: '至少', lt: '小于', lte: '至多', nonempty: '有值', empty: '为空',
-  any_match: '有一条匹配', none_match: '没有一条匹配', all_match: '每条都匹配', none_eq: '都不是', count_gt: '条数大于', contains: '含有' };
+  any_match: '有一条匹配', none_match: '没有一条匹配', all_match: '每条都匹配', none_eq: '都不是', count_gt: '条数大于', contains: '含有', all_eq: '每条都是' };
 // 判据写进存储时可带一句人话（checks[].say，例：「did assembly succeed」这一行是 yes）：有就用它；没有才拿机器判据拼
 // 简单的正则说成人话：^x 以 x 开头、x$ 以 x 结尾、^x$ 是 x；带别的正则符号的照原样
 const reWords = x => { const m = /^(\^)?([^\\^$.*+?()[\]{}|]+)(\$)?$/.exec(String(x)); if (!m) return null; const v = m[2];
@@ -265,6 +265,15 @@ export function approvedCases(plan) {
 /** 这一版相对上次批准：加了哪些用例（只有它们等批准）、摘了哪些（批准时一并交代给 Owner） */
 /** 评审单「要测什么」的指纹（改动面 + 各自引用的用例）。owner 退回时记下，之后它变了 = 执行者照意见改过了 */
 export const scopeFingerprint = plan => createHash('sha1').update(JSON.stringify((plan?.surfaces || []).map(s => [s.id, s.change, s.reuse || [], s.new || []]))).digest('hex').slice(0, 12);
+/** 评审单内容指纹：改动面的全部字段（含风险、没覆盖的点）+ 各用例内容指纹。
+ *  评审单批准前加用例、改风险都不升版本，批准答复靠它认出「批的是不是眼前这一份」（待办卡 key 与数据包里评审单投影同一个值）。
+ *  退回判定仍用 scopeFingerprint：那里只看「要测什么」，风险措辞改了不算照意见改过 */
+export function planFingerprint(plan, caseFps = {}) {
+  const canon = v => Array.isArray(v) ? v.map(canon)
+    : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, canon(v[k])])) : v;
+  const fps = Object.keys(caseFps).sort().map(k => [k, caseFps[k] ?? null]);
+  return createHash('sha256').update(JSON.stringify([canon(plan?.surfaces || []), fps])).digest('hex').slice(0, 12);
+}
 /** owner 退回了这一版、执行者还没照意见改 */
 export const returnedPending = plan => !!(plan?.returned && !plan.approved_at && plan.returned.scope === scopeFingerprint(plan));
 export function planDelta(plan) {

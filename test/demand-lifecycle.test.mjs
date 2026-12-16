@@ -537,13 +537,13 @@ test('内部状态自动优化（阶段 2 后台语义对账）：无活跃 AI �
     const projD = join(tmp, 'proj-d');
     const wtD = makeGitRepo(join(tmp, 'wt-d'));
     makeProject(projD);
-    runCli(['plan', 'new', 'D1', '--title', '老轮次旧单', '--platform', 'android', '--no-code', '--why', '夹具：仅靠 rounds.code 绑定'], { proj: projD });
+    runCli(['plan', 'new', 'D1', '--title', '老轮次旧单', '--platform', 'android', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：仅靠 rounds.code 绑定'], { proj: projD });
     writeFileSync(join(projD, 'cases', 'shared-a.case.json'), JSON.stringify({
       case: 'shared-a', title: '共享用例', platform: 'android',
       tree: [{ op: '启动', expect: [{ id: 'E1', assert: '正常' }] }],
     }, null, 2));
     runCli(['plan', 'add-case', 'D1', '--surface', 'S1', '--change', '面1', '--new', 'shared-a', '--risk', '风险', '--uncovered', '无'], { proj: projD });
-    runCli(['plan', 'new', 'D2', '--title', '老轮次新单', '--platform', 'android', '--no-code', '--why', '夹具：仅靠 rounds.code 绑定'], { proj: projD });
+    runCli(['plan', 'new', 'D2', '--title', '老轮次新单', '--platform', 'android', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：仅靠 rounds.code 绑定'], { proj: projD });
     runCli(['plan', 'add-case', 'D2', '--surface', 'S1', '--change', '面1', '--reuse', 'shared-a', '--risk', '风险', '--uncovered', '无'], { proj: projD });
     mkdirSync(join(projD, 'state', 'rounds'), { recursive: true });
     for (const id of ['D1', 'D2']) {
@@ -605,7 +605,7 @@ test('blocker 自动分流：外部账号限流误标 capability → 自动合�
       optimize: { command: `node ${JSON.stringify(judgeScript)}` },
     }, null, 2));
 
-    runCli(['plan', 'new', 'D1', '--title', '登录页迁移验证', '--platform', 'ios', '--no-code', '--why', '测试阻塞分流'], { proj });
+    runCli(['plan', 'new', 'D1', '--title', '登录页迁移验证', '--platform', 'ios', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '测试阻塞分流'], { proj });
     for (const c of ['case-a', 'case-b', 'case-c']) {
       writeFileSync(join(proj, 'cases', `${c}.case.json`), JSON.stringify({
         case: c, title: `用例 ${c}`, platform: 'ios',

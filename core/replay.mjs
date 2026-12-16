@@ -64,15 +64,24 @@ export function buildCache(root, run, r) {
 export const loadCache = (root, c) => readJSON(cachePath(root, c));
 
 /** 放一遍：run 换成新运行号，逐条执行，有一步失败就停。exec(argv) → { status, ms } 由调用方给（跑 acceptkit 自己） */
-export function replay(root, run, cache, exec) {
+export function replay(root, run, cache, exec, { device = null } = {}) {
   const done = [];
   for (const s of cache.steps) {
-    const argv = s.argv.map(a => a === cache.from_run ? run : a.replace(`--run=${cache.from_run}`, `--run=${run}`));
+    const argv = rebindDevice(s.argv.map(a => a === cache.from_run ? run : a.replace(`--run=${cache.from_run}`, `--run=${run}`)), device);
     const x = exec(argv);
     done.push({ argv, exit: x.status, ms: x.ms, path: shape(argv) });
     if (x.status !== 0) return { ok: false, failedAt: done.length - 1, done };
   }
   return { ok: true, done };
+}
+
+/**
+ * 缓存里记的是上次那台的地址（emulator-5556 这种按启动顺序分的端口号），这次同一台可能是 5554，换一台更是不同：
+ * --sim 的值一律换成本 run 绑定的设备身份（2026-12-07 实测：回放第 33 步 shot --sim emulator-5556 被「一轮只打一台」拒，整份缓存被作废）
+ */
+export function rebindDevice(argv, device) {
+  if (!device) return argv;
+  return argv.map((a, i) => (argv[i - 1] === '--sim' ? device : a.startsWith('--sim=') ? `--sim=${device}` : a));
 }
 
 /** 回放的结果跟基准比，差别大就说出是哪几处 */
@@ -89,6 +98,14 @@ export function compare(cache, done, r) {
 }
 
 /** 差别大：作废缓存（改名留档），记一笔待核对；正常跑完时由 settleCheck 收口 */
+/** 作废是工具自己的毛病造成的（不是被测物变了）：把这次作废的缓存放回去 */
+export function restoreDropped(root, c, run) {
+  const rec = cacheLog(root).filter(x => x.kind === 'dropped' && x.case === c && x.run === run).at(-1);
+  if (!rec?.archived || !existsSync(rec.archived)) return null;
+  if (existsSync(cachePath(root, c))) return null;
+  renameSync(rec.archived, cachePath(root, c));
+  return rec.archived;
+}
 export function dropCache(root, c, run, reasons, r) {
   const p = cachePath(root, c); if (!existsSync(p)) return;
   const to = join(cacheDir(root), `${c}.dropped-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);

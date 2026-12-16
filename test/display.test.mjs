@@ -43,7 +43,7 @@ test('新增设备时用户自己的那一步：只来自用户配置（prefs de
     tree: [{ op: '开机', tags: { carrier: 'page' }, expect: [{ id: 'E1', assert: '看到桌面' }] }] }));
   const env = { ...process.env, HOME: home, ACCEPTKIT_PROJECT: dir, PATH: '/usr/bin:/bin' };   // HOME 换掉：读不到本机 SDK，不碰真设备
   const ak = (...a) => spawnSync(process.execPath, [BIN, ...a], { cwd: dir, encoding: 'utf8', env });
-  ak('plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '开机', '--platform', 'android');
+  ak('plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '开机', '--platform', 'android');
   ak('plan', 'add-case', 'D1', '--surface', 'S1', '--change', '开机', '--reuse', 'c1', '--risk', '看不到', '--uncovered', '无');
   ak('plan', 'approve', 'D1', '--by', '测试', '--quote', '测试夹具');
   ak('run', 'c1', '--demand', 'D1');

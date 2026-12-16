@@ -15,9 +15,14 @@ const reply = (command, argv) => ({ command, argv: ak(argv) });
 import { RESEARCH_REAL } from './input-source.mjs';
 // 看板上直接答：卡片带一份「怎么答」，看板照它画选项和输入框，服务端照它拼命令跑。
 // 页面只回传答的是哪一项（key）、选了第几个、写了什么；命令从服务端重算的卡片里取，不经页面。服务端在 argv 后面补 --by --quote。
-// 每项：{ key, question, argv: [命令词…], options?: [{ label, effect?, args }], pick?: required|optional, recommend?, context? }
-const answerItem = (key, question, argv, options = null, { pick = 'required', recommend = null, context = null } = {}) =>
-  ({ key, question, argv, ...(options?.length ? { options, pick } : {}), ...(recommend ? { recommend } : {}), ...(context ? { context } : {}) });
+// 每项：{ key, question, argv: [命令词…], slots, options?: [{ label, effect?, args, note? }], pick?: required|optional, recommend?, context? }
+// 选了某项即可提交，原话记成「点了「<选项>」」加上补充的话；选项带 note: required 的（如退回）必须写一句说明，执行者要照它改。
+// slots 是要答的人填的空：by / quote 各带它在命令里的参数名（阻塞的原话是 --answer），有选项时另有 pick（选第几项，拼上那项的 args）。
+// 任何代人答复的一方（看板、外部对接）都照这份填空、按参数数组起进程，不自己拼命令。
+const SLOTS = [{ name: 'by', flag: '--by' }, { name: 'quote', flag: '--quote' }];
+const answerItem = (key, question, argv, options = null, { pick = 'required', recommend = null, context = null, slots = SLOTS } = {}) =>
+  ({ key, question, argv, slots: options?.length ? [...slots, { name: 'pick' }] : slots,
+     ...(options?.length ? { options, pick } : {}), ...(recommend ? { recommend } : {}), ...(context ? { context } : {}) });
 const clip = (s, n) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
 
 /** 卡片种类与顺序：next 按这个顺序排；看板 / 手册引用同一份 */
@@ -40,6 +45,7 @@ export const CARD_KINDS = {
   blocker_unasked: '要用户答的阻塞还没写成他能拍板的问题：执行者先补写',
   round_stale: '被测代码变了：先评估影响开新轮',
   device_needed: '运行还没有设备',
+  device_wait: '等设备空出来',
   step_todo: '操作节点还没留过程截图',
   expect_todo: '断言还没有结论',
   rejected: '盲审驳回：照理由补证据，重新判',
@@ -117,7 +123,12 @@ export function planReturnedCard(D, plan) {
   return { kind: 'plan_draft', demand: D, title: `owner 退回了评审单 v${plan.revision}`, detail: [`他的意见：${clip(plan.returned.quote, 300)}`],
     note: `照意见改评审单（${ak(`plan add-case ${D} …`)} 等；改了会升版本），再请他批。意见里有要回答的问题，先回答他`, read: `plan/${D}` };
 }
-export function planApprovalCard(D, plan, delta = null, approvedN = 0, via = null, trig = null) {
+// fingerprint：评审单内容指纹（plan-gate planFingerprint）。批准前改了内容不升版本，key 里带上它，
+// 旧页面上对着旧内容的答复按 key 就对不上、被拒；答复项另带一份，对接方不用拆 key 就能比
+export function planApprovalCard(D, plan, delta = null, approvedN = 0, via = null, trig = null, fingerprint = '') {
+  // 用例没增减时，Owner 要知道到底改了什么才批得了：取这一版的修订说明（plan add-case --why 写进 history 的那句）
+  const last = (plan.history || []).at(-1);
+  const why = last && last.revision === plan.revision ? String(last.change || '').replace(/^S[\w-]*:\s*/, '') : '';
   const change = delta && approvedN ? [delta.added.length && `新加 ${delta.added.length} 条用例（${delta.added.slice(0, 6).join('、')}${delta.added.length > 6 ? ' 等' : ''}）`,
     delta.removed.length && `摘掉 ${delta.removed.length} 条（${delta.removed.slice(0, 6).join('、')}）`].filter(Boolean).join('，') : '';
   return { kind: 'attention', subject: 'plan_approval', demand: D,
@@ -128,12 +139,16 @@ export function planApprovalCard(D, plan, delta = null, approvedN = 0, via = nul
       ...(trig ? [`怎么触发：${trig.real} 条真实路径，${trig['mock-global']} 条只 mock 全局信号，${trig.injected} 条直接注入（只验了判定那一段），${trig.unknown} 条说不清`,
         ...trig.list.slice(0, 12).map(x => `${x.case} ${x.id} ${x.from === 'injected' ? '直接注入' : '说不清怎么触发'}${x.alt ? `；查到的真实测法：${clip(x.alt, 80)}` : ''}`)] : [])] } : {}),
     question: approvedN
-      ? `需求 ${D}「${clip(plan.title, 60)}」的用例评审单改到了 v${plan.revision}：${change || '用例没变'}。已批过的 ${approvedN} 条照常在测，只有这次的改动等你看；同意的话回一句批准的话。`
+      ? `需求 ${D}「${clip(plan.title, 60)}」的用例评审单改到了 v${plan.revision}：${change || (why ? `用例没变，改的是：${clip(why, 200)}` : '用例没变')}。已批过的 ${approvedN} 条照常在测，只有这次的改动等你看；同意的话回一句批准的话。`
       : `需求 ${D}「${clip(plan.title, 60)}」的用例评审单 v${plan.revision} 已经自检通过，请你看一下要测的范围，同意的话回一句批准的话。`,
     note: `把 ${ak(`plan review ${D}`)} 的评审稿交给用户；用户本人同意后先跑 on_reply 记下原话。你不能替他批`,
     on_reply: reply('plan_approve', `plan approve ${D} --by <他> --quote "<原话>" --json`),
     // 他不同意、要改：plan return 记下他的意见，执行者照着改
     on_reject: reply('plan_return', `plan return ${D} --by <他> --quote "<他的意见>" --json`),
+    answer: [{ ...answerItem(`plan:${D}:v${plan.revision}:${fingerprint}`, `评审单 v${plan.revision} 同不同意？`, ['plan'], [
+      { label: '批准', effect: '按这份评审单开测', args: ['approve', D] },
+      { label: '退回', effect: '执行者照你写的意见改，再请你批', args: ['return', D], note: 'required' },
+    ]), fingerprint }],
     read: `plan/${D}` };
 }
 
@@ -213,7 +228,7 @@ export function caseRereviewCard(D, items) {
 
 // ---- finding ----
 export function findingCard(D, f) {
-  return { kind: 'attention', subject: 'finding', demand: D, finding: f.id, title: `${f.id} 等 owner 拍板：${clip(f.what, 60)}`,
+  return { kind: 'attention', subject: 'finding', demand: D, finding: f.id, title: `${f.id} 要你定：${clip(f.what, 60)}`,
     question: clip(f.decide || f.what, 300),
     ...(f.options?.length ? { options: f.options.map((o, i) => `${i + 1}. ${o.label} => ${o.effect}`) } : {}),
     ...(f.recommend ? { recommend: clip(f.recommend, 200) } : {}),
@@ -221,6 +236,10 @@ export function findingCard(D, f) {
     note: `把 question 和 options 原样交给用户（也可以请他在看板上直接定）。他一回复，先跑 on_reply 记下原话再做别的`
       + `（一句话回了几条就 --finding F1,F2）；他说看不懂：${ak(`plan bounce ${D} --finding ${f.id} --by <他> --quote "<哪里看不懂>" --json`)}`,
     on_reply: reply('plan_decide', `plan decide ${D} --finding ${f.id} --by <他> --quote "<原话>" [--option <序号|recommend>] --json`),
+    answer: [answerItem(`finding:${D}:${f.id}`, clip(f.decide || f.what, 300), ['plan', 'decide', D, `--finding=${f.id}`],
+      [...(f.options || []).map((o, i) => ({ label: String(o.label), ...(o.effect ? { effect: String(o.effect) } : {}), args: [`--option=${i + 1}`] })),
+        ...(f.recommend ? [{ label: '照推荐', effect: clip(f.recommend, 200), args: ['--option=recommend'] }] : [])],
+      { pick: 'optional', recommend: f.recommend ? clip(f.recommend, 200) : null })],
     read: `finding/${D}/${f.id}` };
 }
 export function findingUnclearCard(D, f, problems) {
@@ -285,7 +304,9 @@ export function blockerCard(D, b, ids = [b.id]) {
       ? '等用户答复；回了先跑 on_reply 记下原话'
       : `${ak(`blockers ${D} --raise`)}，把输出原样交给用户（没写解锁条件的先 ${ak(`blockers ${D} --set ${b.id} --unlock "…"`)}）`,
     // 还没提的先提，提了下一轮才是等回答的那张，on_reply 跟着它出
-    ...(raised ? { on_reply: reply('blockers', `blockers ${D} --ack ${ids.join(',')} --answer "<原话>" --by <他> --json`) } : {}),
+    ...(raised ? { on_reply: reply('blockers', `blockers ${D} --ack ${ids.join(',')} --answer "<原话>" --by <他> --json`),
+      answer: [answerItem(`blocker:${D}:${ids.join(',')}`, clip(b.ask?.question || b.unlock || b.text || '卡住了', 300), ['blockers', D, `--ack=${ids.join(',')}`], null,
+        { slots: [{ name: 'by', flag: '--by' }, { name: 'quote', flag: '--answer' }], recommend: b.ask?.recommend ? clip(b.ask.recommend, 200) : null })] } : {}),
     read: `blocker/${D}/${b.id}` };
 }
 // 要 owner 答的阻塞还没写成问题：执行者先补写（一组同一个解锁条件的一次写完）
@@ -359,6 +380,16 @@ export function heldByPlan(card, held) {
   return { held: held.map(c => ({ case: c.case, expects: c.expects || [], detail: c.detail || [] })),
     detail: [...(card.detail || []), line],
     ...(card.question ? { question: `${card.question}${line}。` } : {}) };
+}
+// 挂起类卡片：执行者现在没事可做，也不是要问人的事（等 owner 回答、等设备空出来）。停钩子放行、wait 接着等、连接器不算停滞
+export const WAITING_KINDS = new Set(['attention', 'device_wait']);
+export const doableCards = cards => cards.filter(c => !WAITING_KINDS.has(c.kind));
+// 设备都被别的 run 占着：这个运行挂起，不问人。acceptkit wait 和连接器会接着 device acquire，占上了就继续
+export function deviceWaitCard(run, waiting, how = null) {
+  return { kind: 'device_wait', run, waiting, title: `运行 ${run} 在等设备空出来（${waiting.join('、')}）`,
+    ...(how ? { detail: [clip(how, 300)] } : {}),
+    note: `不用做别的，也不问人：起 acceptkit wait <需求> --json（放后台），设备一空它会替这个运行占上并返回，你接着测`,
+    read: `run/${run}` };
 }
 // how：上一次 acquire 选中了可启动的机器却没能起来时，说明怎么手动启动
 export function deviceNeededCard(run, how = null) {
@@ -657,7 +688,7 @@ export function handoverDropAttentionCard(D, oldD, drops) {
 /** 文本模式：编号清单。空清单的那句话是循环的停止条件（docs/002-protocol.md 第二节）。 */
 export function formatCards(D, cards) {
   if (!cards.length) return `需求 ${D}：这个需求没有剩下的事，报告都出完了：acceptkit link ${D} 把报告地址给用户`;
-  const onlyAsk = cards.every(c => c.kind === 'attention');
+  const onlyAsk = cards.every(c => WAITING_KINDS.has(c.kind));
   const L = [`需求 ${D} 还剩 ${cards.length} 件事（从上往下做；attention 要原样问用户${onlyAsk ? '，现在只剩这些：问完停下等回答' : '，与它无关的照常做'}）：`];
   cards.forEach((c, i) => {
     L.push(`${String(i + 1).padStart(3)}. [${c.kind}] ${c.title}`);

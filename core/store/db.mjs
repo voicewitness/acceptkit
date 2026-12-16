@@ -66,6 +66,9 @@ CREATE TABLE IF NOT EXISTS review_cards (
   items TEXT NOT NULL, canaries TEXT);
 CREATE TABLE IF NOT EXISTS review_canaries (
   id INTEGER PRIMARY KEY AUTOINCREMENT, dim TEXT NOT NULL, item TEXT NOT NULL, max_score INTEGER NOT NULL, source TEXT, quote TEXT);
+-- 数据包版本（core/archive.mjs）：每个需求每个版本一份清单（各对象的 kind / key / sha256）。版本号只在清单变了时加一
+CREATE TABLE IF NOT EXISTS archive_manifests (
+  demand TEXT NOT NULL, rev INTEGER NOT NULL, at TEXT NOT NULL, entries TEXT NOT NULL, PRIMARY KEY (demand, rev));
 CREATE INDEX IF NOT EXISTS ix_assess_subject ON assessments(subject_kind, subject_id, phase);
 CREATE INDEX IF NOT EXISTS ix_items_assess ON assessment_items(assessment_id);
 CREATE UNIQUE INDEX IF NOT EXISTS ix_sugg_key ON suggestions(ikey);
@@ -183,6 +186,26 @@ export function latestAssessment(root, subject_kind, subject_id, phase, basis = 
   const r = { ...a, dims: JSON.parse(a.dims), stale: basis != null && a.basis !== basis };
   r.items = db.prepare('SELECT * FROM assessment_items WHERE assessment_id = ? ORDER BY id').all(a.id);
   return r;
+}
+// ---- 数据包版本 ----
+/** 某个版本的清单；没有这个版本返回 null */
+export function archiveManifest(root, demand, rev) {
+  const r = openDb(root).prepare('SELECT rev, entries FROM archive_manifests WHERE demand = ? AND rev = ?').get(demand, rev);
+  return r ? JSON.parse(r.entries) : null;
+}
+/** 把这次算出的清单记成版本：与最近一版相同沿用版本号，不同则加一并存下。
+ *  读最近一版和写新版本在同一个 IMMEDIATE 事务里：两个导出同时跑，不会都算出同一个新版本号、也不会把同一份清单记两版 */
+export function commitArchiveManifest(root, demand, entries) {
+  const db = openDb(root), body = JSON.stringify(entries);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const last = db.prepare('SELECT rev, entries FROM archive_manifests WHERE demand = ? ORDER BY rev DESC LIMIT 1').get(demand);
+    if (last && last.entries === body) { db.exec('COMMIT'); return { rev: last.rev, changed: false }; }
+    const rev = (last?.rev || 0) + 1;
+    db.prepare('INSERT INTO archive_manifests(demand, rev, at, entries) VALUES (?,?,?,?)').run(demand, rev, new Date().toISOString(), body);
+    db.exec('COMMIT');
+    return { rev, changed: true };
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
 }
 // ---- 用例评审 ----
 export const getMeta = (root, k) => openDb(root).prepare('SELECT v FROM meta WHERE k = ?').get(k)?.v ?? null;

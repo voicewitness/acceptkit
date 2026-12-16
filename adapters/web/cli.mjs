@@ -26,7 +26,7 @@ async function obscuring(page) {
 
 try {
   if (cmd === 'open') {
-    const r = await launchDebugChrome({ port: Number(opt.port), profile: opt.profile, url: opt.url || 'about:blank', pref: opt.pref || null });
+    const r = await launchDebugChrome({ port: Number(opt.port), profile: opt.profile, url: opt.url || 'about:blank', pref: opt.pref || null, headless: !!opt.headless });
     if (r.reused && opt.url) { const p = await new Page(Number(opt.port)).connect(); await p.nav(opt.url); p.close(); }
     out({ ok: true, ...r });
   } else if (cmd === 'tab') {
@@ -46,9 +46,40 @@ try {
     out({ ok: true, url, title, obscuring_check: obs, shot });
   } else if (cmd === 'observe') {
     const page = await new Page(Number(opt.port), opt.tab, opt.target || null).connect();
-    if (opt.url) { await page.nav(opt.url); await page.wait(Number(opt.wait || 3000)); }
+    // --wait-for：等到页面上出现这个再读（前端渲染的页面，导航完成时 DOM 常常还是空的：12-07 跑分实测 --wait 2500 仍读到空白）。
+    // 给了它，--wait 就是等待上限；等不到照常读，读到什么判什么，等的结果写进输出
+    const waitFor = opt['wait-for'];
+    // 不切前台：Page.bringToFront 在 macOS 上会把 Chrome 窗口激活、抢走用户正在用的焦点（12-08 用户：「为什么你的测试要抢占焦点」）。
+    // 后台标签页不出帧的问题由 eval 期间的出帧泵（cdp.mjs eval）和启动参数解决，不靠切前台
+    if (opt.url) await page.nav(opt.url);
+    let waited = null;
+    if (waitFor) {
+      const probe = waitFor.startsWith('text:') ? `document.body&&document.body.innerText.includes(${JSON.stringify(waitFor.slice(5))})` : `!!document.querySelector(${JSON.stringify(waitFor)})`;
+      const limit = Number(opt.wait || 10000), t0 = Date.now();
+      waited = { for: waitFor, found: false };
+      while (Date.now() - t0 < limit) { if (await page.eval(probe) === true) { waited.found = true; break; } await page.wait(200); }
+      waited.ms = Date.now() - t0;
+    } else if (opt.url) await page.wait(Number(opt.wait || 3000));
     else if (opt.wait) await page.wait(Number(opt.wait));
-    const value = opt.eval ? await page.eval(opt.eval) : null;
+    let value = opt.eval ? await page.eval(opt.eval) : null;
+    // --reload-eval：读完后刷新页面、等同样的条件，再读一次，结果放在 after_reload 下。
+    // 「刷新后还在」只能这样验：页面脚本里自己调 location.reload() 会把正在跑的这段脚本一起打断（12-08 跑分实测）
+    if (opt['reload-eval'] && !(value && value.__err)) {
+      await page.nav(await page.eval('location.href'));
+      if (waitFor) { const t0 = Date.now(); while (Date.now() - t0 < Number(opt.wait || 10000) && await page.eval(waitFor.startsWith('text:') ? `document.body&&document.body.innerText.includes(${JSON.stringify(waitFor.slice(5))})` : `!!document.querySelector(${JSON.stringify(waitFor)})`) !== true) await page.wait(200); }
+      else await page.wait(Number(opt.wait || 3000));
+      const again = await page.eval(opt['reload-eval']);
+      value = value && typeof value === 'object' && !Array.isArray(value) ? { ...value, after_reload: again } : { value, after_reload: again };
+    }
+    // --click：读完后用真实鼠标点一下（CDP Input 事件，带用户激活）。页面脚本里的 el.click() 不算用户手势，
+    // 剪贴板写入、window.open、文件选择框都会被浏览器拒掉——拿它验这些动作会把正常功能判成坏的（实测：某看板的「复制草稿」按钮被判成坏的）
+    if (opt.click && !(value && value.__err)) {
+      const at = await page.eval(`(()=>{const e=document.querySelector(${JSON.stringify(opt.click)});if(!e)return null;e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+      let after;
+      if (!at || at.__err) after = { __err: `找不到要点的元素 ${opt.click}` };
+      else { await page.wait(200); await page.clickAt(at.x, at.y); await page.wait(Number(opt.settle || 500)); after = opt['click-eval'] ? await page.eval(opt['click-eval']) : { clicked: true }; }
+      value = value && typeof value === 'object' && !Array.isArray(value) ? { ...value, after_click: after } : { value, after_click: after };
+    }
     const url = await page.eval('location.href'); const title = await page.eval('document.title');
     // 结论截图要拍到读到的值：先把它滚进视口（内层滚动容器也滚）
     let reveal = null;
@@ -61,7 +92,7 @@ try {
     const obs = await obscuring(page);
     if (opt.out) await page.shot(opt.out);
     page.close();
-    out({ ok: !(value && value.__err), url, title, value, reveal, obscuring_check: obs, shot: opt.out || null, ...(value && value.__err ? { error: value.__err } : {}) });
+    out({ ok: !(value && value.__err), url, title, value, reveal, obscuring_check: obs, shot: opt.out || null, ...(waited ? { waited } : {}), ...(value && value.__err ? { error: value.__err } : {}) });
   } else {
     out({ ok: false, error: `未知子命令 ${cmd}` }); process.exit(1);
   }

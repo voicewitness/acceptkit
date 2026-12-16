@@ -10,12 +10,12 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { readJSONCached } from './json-cache.mjs';
 import { isOwnerFinding } from './finding-quality.mjs';
 import { join } from 'node:path';
-import { surfacesOfCase, loadPlan, planCases, approvedCases, planDelta, checkPlan, readBlockers, returnedPending, caseEdits, caseFingerprints, inheritAnswers } from './plan-gate.mjs';
+import { surfacesOfCase, loadPlan, planCases, approvedCases, planDelta, checkPlan, readBlockers, returnedPending, caseEdits, caseFingerprints, inheritAnswers, planFingerprint } from './plan-gate.mjs';
 import { loadDemands, isDemandActive } from './demand-registry.mjs';
 import { worktreePeersOf } from './demand-identity.mjs';
 import { loadOps, doableOn } from './ops.mjs';
 import { loadRounds, repoSnapshot, demandRecords, resolveState, noShotHolders, shotInRound } from './rounds.mjs';
-import { reviewItems, isImage, appShotsIn, assertionGaps, nonUiRead, staticOnlyRun } from './evidence-gate.mjs';
+import { reviewItems, supersededStepKeys, isImage, appShotsIn, assertionGaps, nonUiRead, staticOnlyRun } from './evidence-gate.mjs';
 import { hostOfCase } from './hosts.mjs';
 import { findingProblems, blockerAskProblems } from './finding-quality.mjs';
 import { normalizePlatforms, RUNTIME_PLATFORMS } from './platform.mjs';
@@ -87,7 +87,10 @@ function defaultPlanErrors(root, plan) {
 // finding 是否在等 owner 拍板 —— 与看板 findingStatus 的「待 owner 定」同口径：
 // 已定、执行者已收口、decide 写明执行者自决的，都不算。
 const undecided = f => !f.decided_by && !f.settled && !/^执行者|自决|执行者按/.test(String(f.decide || ''));
-const awaitingOwner = f => undecided(f) && isOwnerFinding(f);
+/** 这条 finding 归 owner 定、还没定（写没写清另算）。看板「等你定」和 next 的 finding 卡片共用这一个判断 */
+export const awaitingOwner = f => undecided(f) && isOwnerFinding(f);
+/** 归 owner 定、而且写清楚了（性质 / 影响 / 为什么 / 选项齐）：next 出 attention、看板算「等你定」的就是这些；写不清的是执行者的待办 */
+export const findingReady = f => awaitingOwner(f) && !findingProblems(f).length;
 
 // 轮次漂移：与 engine roundCodeDrift 同一判据，但只读 —— 没有轮次文件就当没配被测仓
 function roundDrift(root, D) {
@@ -155,26 +158,27 @@ export const carriedExpects = (root, D, caseName) => untested(root, D, null).car
 
 /** 一个运行里的卡片（device_needed → step_todo → expect_todo → rejected → review_due → report_due）+ 是否停滞。
  *  carried：这条用例里结论继承自更早一轮的断言 id（untested 的 carried） */
-function deviceDrift(r) {
-  // 看板逐个需求、逐个运行都问一次 adb（一次 ~50ms，几百个运行就是几秒）：同一台设备的结论记 3 秒。
-  // 卡片是提示，真动设备时 engine 会再核，3 秒的旧结论不会让人动错设备
-  const mk = (r.device?.key || '') + ':' + (r.device?.boot_id || '');
-  const hit = driftMemo.get(mk);
-  if (hit && Date.now() - hit.at < 3000) return hit.v;
-  const v = deviceDriftRaw(r);
-  driftMemo.set(mk, { v, at: Date.now() });
+// 看板逐个需求、逐个运行都要问一台设备「现在在哪、这次开机号是多少」（每问一次 adb 要几十到几百毫秒）。
+// 按设备记 15 秒（和设备表的刷新间隔一样）：以前按「设备 + 运行当时的开机号」记 3 秒，一个大需求的面板要算十几秒，
+// 算到一半就过期、每个老运行各问一遍，一个面板光 adb 就 30s（12-10 实测）。卡片是提示，真动设备时 engine 会再核
+const DEV_TTL = 15_000;
+const devMemo = new Map();   // key → { at, addr, boot }
+function deviceNow(key) {
+  const hit = devMemo.get(key);
+  if (hit && Date.now() - hit.at < DEV_TTL) return hit;
+  const addr = ANDROID.addressOf(key);
+  const v = { at: Date.now(), addr, boot: addr ? ANDROID.bootId(addr) : null };
+  devMemo.set(key, v);
   return v;
 }
-const driftMemo = new Map();
-function deviceDriftRaw(r) {
+function deviceDrift(r) {
   const key = r.device?.key;
   if (!key || !r.device.boot_id || !/^avd:/.test(key)) return null;
   try {
     if (!ANDROID.available()) return null;
-    const addr = ANDROID.addressOf(key);
+    const { addr, boot } = deviceNow(key);
     if (!addr) return { kind: 'gone', why: `${key} 现在没开（停了 / 被关了），之前的地址 ${r.device.address || '?'} 可能已经指向别的设备` };
-    const b = ANDROID.bootId(addr);
-    if (b && b !== r.device.boot_id) return { kind: 'rebooted', why: `${key} 在占用之后重启过（开机号变了），期间谁动过它不知道` };
+    if (boot && boot !== r.device.boot_id) return { kind: 'rebooted', why: `${key} 在占用之后重启过（开机号变了），期间谁动过它不知道` };
   } catch { /* 查不了就不报，动设备时 engine 还会再核 */ }
   return null;
 }
@@ -227,6 +231,8 @@ function runCards(root, cfg, D, { id, dir, r }, blockers, allBlockers, carried =
     const cfgAt = (() => { try { return statSync(join(root, 'acceptkit.project.json')).mtimeMs; } catch { return 0; } })();
     const current = last && Date.parse(last.at) > cfgAt;
     if (current && last.decision === 'create' && last.ask) attention.push(C.deviceAttentionCard(id, last.ask, last.ask_detail || []));
+    // 只是在等别的 run 放手：整个运行挂起，只出一张等设备的卡（没设备，步骤和断言卡都做不了）
+    else if (current && last.decision === 'create' && last.waiting?.length) return { cards: [C.deviceWaitCard(id, last.waiting, last.how || null)], attention, stalled: 0 };
     else out.push(C.deviceNeededCard(id, current && last.decision !== 'reuse' ? last.how || null : null));
   }
   // 占着的设备停了 / 重启过：通知占用它的运行，先核对再往下做（engine liveAddress 同一口径；只核对记过开机号的占用）
@@ -248,7 +254,8 @@ function runCards(root, cfg, D, { id, dir, r }, blockers, allBlockers, carried =
     out.push(C.evidenceGapCard(id, gapIds, AG, nonUi));
   }
   const items = reviewItems(r, { any: true, dir });
-  const rejected = items.filter(i => i.rv.state !== 'pending' && i.rv.state !== 'ok');
+  const superseded = supersededStepKeys(items);
+  const rejected = items.filter(i => i.rv.state !== 'pending' && i.rv.state !== 'ok' && !superseded.has(i.key));
   const pending = items.filter(i => i.rv.state === 'pending');
   for (const it of rejected) out.push(C.rejectedCard(id, it));
   if (pending.length) out.push(C.reviewDueCard(id, pending));
@@ -287,10 +294,16 @@ const shotsIn = d => {
   if (!shotMemo.has(d)) shotMemo.set(d, appShotsIn(d));
   return shotMemo.get(d);
 };
+/** 这张卡片是谁的活：owner（要交给人回答的）| exec（执行者自己做的）。
+ *  「谁的活」只在这里定一次，写进每张卡片的 who；看板的「等你处理」、用例板的「卡在哪、谁在推」都只读 who，
+ *  不再各自从阻塞项 / 评审单字段推一遍（L4 一份计算）。以前看板拿 b.reported、「有没有新加用例」自己判，
+ *  同一页上一处写「需要你拍板」、另一处写「现在没有要你做的事」（实测出现过不止一次）。
+ *  等人的卡片 = attention 且带 question（原样交给人的那句）；还没写成问题的 attention 是执行者要先提的。 */
+export const whoOf = c => (c?.kind === 'attention' && c.question ? 'owner' : 'exec');
 export function nextCards(root, D, opts = {}) {
   const outer = !shotMemo;
   if (outer) shotMemo = new Map();
-  try { return nextCardsInner(root, D, opts); } finally { if (outer) shotMemo = null; }
+  try { const cs = nextCardsInner(root, D, opts); for (const c of cs || []) c.who = whoOf(c); return cs; } finally { if (outer) shotMemo = null; }
 }
 function nextCardsInner(root, D, opts) {
   const demandsMap = loadDemands(root);
@@ -345,7 +358,7 @@ function nextCardsInner(root, D, opts) {
     const trig = { real: 0, 'mock-global': 0, injected: 0, unknown: 0, list: [] }, ops0 = loadOps(root);
     for (const name of scope) { const c = caseOf(root, name); if (!c || ['probe', 'smoke'].includes(c.kind)) continue;
       for (const x of caseInputs(c, ops0, loadConfigSets(root))) { trig[x.from]++; if (x.from === 'injected' || x.from === 'unknown') trig.list.push({ case: name, id: x.id, from: x.from, alt: x.research?.alt }); } }
-    attention.push(C.planApprovalCard(D, plan, delta, approved.size, via, trig));
+    attention.push(C.planApprovalCard(D, plan, delta, approved.size, via, trig, planFingerprint(plan, caseFingerprints(join(root, 'cases'), plan))));
   }
 
   // 有代码改动：先研究改动；研究里的删段切点，五问逐题答完（答案由 plan check 对账）
@@ -434,8 +447,7 @@ function nextCardsInner(root, D, opts) {
     if (items.length) own.push(C.ownerAnsweredCard(D, items)); }
   // 写得 owner 定不了的不算「等你定」，是执行者的待办（与看板同口径）
   for (const f of (plan.findings || []).filter(awaitingOwner)) {
-    const bad = findingProblems(f);
-    if (bad.length) own.push(C.findingUnclearCard(D, f, bad)); else attention.push(C.findingCard(D, f));
+    if (findingReady(f)) attention.push(C.findingCard(D, f)); else own.push(C.findingUnclearCard(D, f, findingProblems(f)));
   }
   // 用例 / 环境问题：执行者自己修、自己收口
   for (const f of (plan.findings || []).filter(f => undecided(f) && !isOwnerFinding(f))) own.push(C.findingOwnCard(D, f));

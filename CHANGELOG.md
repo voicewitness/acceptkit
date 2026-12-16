@@ -2,6 +2,8 @@
 
 ## 0.1.0 — 首次公开
 
+- 网络 adb 设备（`adb connect host:port`，如远程 / 云端 Android）：设备号 `host:port` 认作 Android，`shot` 也按它走 Android 截图（以前误当 iOS 拒截）；白名单条目的 `profile.frida_remote` 写了 TCP 端点时，sidecar 用 `frida -H <端点>` 连，不再固定 `-D <设备号>`
+- 新增外挂观测通道（`via: "sidecar"`，默认不开）：`acceptkit sidecar server|start|stop|status` 由工具起 Frida 会话、把探针输出与会话元数据（附加上没有、中途断开没有、正常退出没有、脚本哈希、进程号来源）落进运行目录，`observe` 用 `exec: sidecar-log` 读、按谓词判，执行者不手抄读数。只给明确要求的用例：用例顶层要写 `sidecar` 声明（工具、谁要求的、原话、为什么、同通道阳性对照），没写 Q48 拦下、`sidecar start` 拒收；设备要被本运行占着，包名取项目宿主配置。见 `core/sidecar.mjs`、`test/sidecar.test.mjs`
 - 测试账号命名建议：id 写成 `<组>-<编号>`（如 `normal-01`），kind 记同一个组名。不合格式照样登记，`account set` / `account list` 给出建议的 id 和改法；`account get <组名> <字段>` 取组里编号最小的号（配方和用例引用检查同口径）；新命令 `account rename <旧> <新>` 连项目里操作配方和用例中的引用一起改
 - `clarify` 的界面字核对只管在界面上验的断言：读文件 / 工具输出的（`via` 不是 ui，或观测配方不走界面通道），「怎么看」里「」引用的是文件里的字段名和取值，不再去被测代码里逐字找、判「照页面上实际的字写」
 - 前提核成不成立、而本运行有已提给 owner 还没答的阻塞时，不再按 90 分钟过期（以前一晚上重核好几轮，状态没变、白多证据要盲审）；owner 答了本运行的阻塞、或设备重新占用时才要重核。`wait` 只有等人的事真被答掉时才写 `woke: answered`，只是出现执行者能做的新卡写 `ready`

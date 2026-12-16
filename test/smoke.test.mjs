@@ -26,7 +26,7 @@ function project() {
   writeFileSync(join(dir, 'cases', 'c1.case.json'), JSON.stringify({ case: 'c1', title: '首页问候语', platform: 'android',
     classifications: { carrier: ['page'] },
     tree: [{ op: '打开「首页」', tags: { carrier: 'page' }, expect: [{ id: 'E1', assert: '页面顶部显示「你好」' }] }] }));
-  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'android');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'android');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   return dir;
@@ -108,6 +108,11 @@ test('环境检查：包对不上、残留覆盖配置、没登记的装包都�
   const h = hostChecks({ maxSwapPct: 80, maxLoadPerCore: 1.5 }, { swap: () => 'vm.swapusage: total = 32768.00M  used = 31500.00M  free = 1268.00M', load: () => 4, cores: () => 8 });
   assert.equal(h.find(c => c.id === 'host_swap').ok, false);
   assert.equal(h.find(c => c.id === 'host_load').ok, true);
+  const busy = { swap: () => 'vm.swapusage: total = 32768.00M  used = 1000.00M  free = 31768.00M', load: () => 30, cores: () => 14 };
+  assert.equal(hostChecks({ platform: 'android' }, { ...busy, sims: () => 2 }).find(c => c.id === 'host_load').ok, true, '本平台 ≤2 台模拟器：负载高也不挡');
+  assert.match(hostChecks({ platform: 'android' }, { ...busy, sims: () => 2 }).find(c => c.id === 'host_load').note, /≤2 台不看负载/);
+  assert.equal(hostChecks({ platform: 'android' }, { ...busy, sims: () => 3 }).find(c => c.id === 'host_load').ok, false, '超过 2 台才看负载');
+  assert.equal(hostChecks({ platform: 'ios' }, { ...busy, sims: () => null }).find(c => c.id === 'host_load').ok, false, '数不出模拟器台数：照旧按负载判');
   assert.equal(smokeState([{ id: 'r', r: { results: { S1: { status: 'pass' } }, smoke_env: { checks: [{ id: 'pkg_sha', ok: null }] } } }], { items: [{ id: 'S1' }] }).state, 'fail',
     '读不到的环境项也不算过');
 });

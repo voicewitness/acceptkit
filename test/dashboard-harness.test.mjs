@@ -81,7 +81,7 @@ test('看板去重计数、gap 证据不全、截图芯片、用例结论树、�
     return r;
   };
 
-  ak('plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '删段稳定性验收', '--platform', 'ios');
+  ak('plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '删段稳定性验收', '--platform', 'ios');
   // 故意把 c1 同时放进 S1 的 reuse 与 S2 的 reuse，检验去重计数
   ak('plan', 'add-case', 'D1', '--surface', 'S1', '--change', '删掉老引擎启动装配段', '--reuse', 'c1', '--risk', '冷启崩溃', '--uncovered', '离线降级');
   ak('plan', 'add-case', 'D1', '--surface', 'S2', '--change', '访客模式规则表移除', '--reuse', 'c2', '--risk', '设备标识 泄露', '--uncovered', '网络改写');
@@ -239,7 +239,7 @@ test('结构化稳定性边界：plan uncovered 校验、闭环状态流转与�
   });
   const ok = (...a) => { const r = runAk(...a); assert.equal(r.status, 0, `${a.join(' ')}\n${r.stderr}`); return r; };
 
-  ok('plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '边界测试', '--platform', 'ios');
+  ok('plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '边界测试', '--platform', 'ios');
   ok('plan', 'add-case', 'D1', '--surface', 'S1', '--change', '删掉 访客 老规则表', '--reuse', 'c1', '--risk', '访客 管控失效');
   ok('plan', 'finding', 'D1', '--what', '切访客模式空窗期内是否接受无管控', '--kind', 'design_gap', '--impact', '切模式后数秒内无管控',
     '--why', '老链路已删且新链只接冷启', '--option', '接受空窗 => 合码不改代码', '--option', '补热切换 => 延后合码',
@@ -317,7 +317,7 @@ test('执行精度：弱通过分层、assessRunPost 读法漂移/装置噪音�
   });
   const ok = (...a) => { const r = runAk(...a); assert.equal(r.status, 0, `${a.join(' ')}\n${r.stderr}`); return r; };
 
-  ok('plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '精度测试', '--platform', 'web');
+  ok('plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '精度测试', '--platform', 'web');
   ok('plan', 'add-case', 'D1', '--surface', 'S1', '--change', '改动面', '--reuse', 'c1', '--risk', '逻辑回归', '--uncovered', '无');
   ok('plan', 'approve', 'D1', '--by', 'owner', '--quote', '批准');
 
@@ -472,7 +472,7 @@ test('过期用例退役闭环：plan add-case --replaces 加新退旧、plan un
   });
   const ok = (...a) => { const r = runAk(...a); assert.equal(r.status, 0, `${a.join(' ')}\n${r.stderr}`); return r; };
 
-  ok('plan', 'new', 'D10', '--no-code', '--why', '夹具：验收形态升级', '--title', '示例需求验收', '--platform', 'ios');
+  ok('plan', 'new', 'D10', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：验收形态升级', '--title', '示例需求验收', '--platform', 'ios');
   ok('plan', 'add-case', 'D10', '--surface', 'S0', '--change', '旧迁移面', '--reuse', 'old-dryrun,old-zombie', '--risk', '旧链路回归', '--uncovered', '无');
 
   // 1. 加新退旧：S3 新增 new-real，同时用 --replaces 把 S0 里的 old-dryrun 摘掉
@@ -495,7 +495,7 @@ test('过期用例退役闭环：plan add-case --replaces 加新退旧、plan un
   assert.equal(retiredCase.retired.replaced_by, 'new-real', '用例资产应持久化 retired.replaced_by');
 
   // 3. 防误复用闸：后续新需求不能再 --reuse 已退役的 old-zombie
-  ok('plan', 'new', 'D11', '--no-code', '--why', '夹具：下个需求', '--title', '下个需求', '--platform', 'ios');
+  ok('plan', 'new', 'D11', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：下个需求', '--title', '下个需求', '--platform', 'ios');
   const reuseRetired = runAk('plan', 'add-case', 'D11', '--surface', 'S1', '--change', '复用旧用例', '--reuse', 'old-zombie', '--risk', '风险', '--uncovered', '无');
   assert.notEqual(reuseRetired.status, 0, '已退役用例不应允许被后续需求 --reuse');
   assert.match(reuseRetired.stderr, /已退役.*new-real/);
@@ -523,7 +523,7 @@ test('看板去歧义：用例盲审通过静默不抢实测「通过」风头�
     assert.equal(r.status, 0, `${a.join(' ')}\n${r.stderr}`);
     return r;
   };
-  ak('plan', 'new', 'D9', '--no-code', '--why', '夹具：没有代码改动', '--title', '冷启稳定性', '--platform', 'ios');
+  ak('plan', 'new', 'D9', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '冷启稳定性', '--platform', 'ios');
   ak('plan', 'add-case', 'D9', '--surface', 'S1', '--change', '启动装配', '--reuse', 'boot-std', '--risk', '冷启崩溃', '--uncovered', '无');
   ak('plan', 'approve', 'D9', '--by', 'owner', '--quote', '批');
 

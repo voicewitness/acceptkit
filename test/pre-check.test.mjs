@@ -22,7 +22,7 @@ function setup() {
     preconditions: [{ text: '已用测试账号登录', manual: { why: '登录由运行环境准备' } }],
     classifications: { carrier: ['page'] },
     tree: [{ op: '打开「首页」', tags: { carrier: 'page' }, shows: ['你好'], expect: [{ id: 'E1', assert: '页面顶部显示「你好」' }] }] }));
-  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   ok(dir, 'run', 'c1', '--demand', 'D1');
@@ -137,7 +137,7 @@ test('项目级基线不变式 + 覆盖让位 + 残留覆盖文件 + --evidence 
   mkCase('c-normal');
   mkCase('c-offline', { config: ['engine-off'] });
   mkCase('c-ov', { config: ['custom-override'] });
-  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '测', '--platform', 'android');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '测', '--platform', 'android');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', 'a', '--reuse', 'c-normal', '--risk', 'r', '--uncovered', '无');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S2', '--change', 'b', '--reuse', 'c-offline', '--risk', 'r', '--uncovered', '无');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S3', '--change', 'c', '--reuse', 'c-ov', '--risk', 'r', '--uncovered', '无');
@@ -204,7 +204,7 @@ test('多臂配置分支核对：核对臂 A 放行臂 A 断言且不卡死在�
       { op: '反臂触发', config: ['sw-off'], tags: { carrier: 'web' }, expect: [{ id: 'E2', assert: '关态不生效' }] },
     ],
   }));
-  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '测', '--platform', 'web');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '测', '--platform', 'web');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', 'a', '--reuse', 'c-arms', '--risk', 'r', '--uncovered', '无');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   ok(dir, 'run', 'c-arms', '--demand', 'D1');
@@ -291,7 +291,7 @@ test('pre --check：自动跑基线 check.cmd 并把原始输出落盘成证据�
     case: 'c1', title: '自动核对', platform: 'web', classifications: { carrier: ['web'] },
     tree: [{ op: '读页面', tags: { carrier: 'web' }, expect: [{ id: 'E1', assert: '页面正常' }] }],
   }));
-  ok(dir, 'plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '测', '--platform', 'web');
+  ok(dir, 'plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '测', '--platform', 'web');
   ok(dir, 'plan', 'add-case', 'D1', '--surface', 'S1', '--change', 'a', '--reuse', 'c1', '--risk', 'r', '--uncovered', '无');
   ok(dir, 'plan', 'approve', 'D1', '--by', 'owner', '--quote', '可以');
   ok(dir, 'run', 'c1', '--demand', 'D1');

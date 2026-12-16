@@ -39,7 +39,7 @@ test('评审单写入口（plan recheck --why、add-case 的说明）过同一�
   writeFileSync(join(dir, 'cases', 'c1.case.json'), JSON.stringify({ case: 'c1', title: '首页问候语', platform: 'web', input: 'real', classifications: { carrier: ['page'] },
     tree: [{ op: '打开「首页」', tags: { carrier: 'page' }, shows: ['你好'], expect: [{ id: 'E1', assert: '显示「你好」' }] }] }));
   const ak = (...a) => spawnSync(process.execPath, [BIN, ...a], { cwd: dir, encoding: 'utf8', env: { ...process.env, ACCEPTKIT_PROJECT: dir, HOME: dir } });
-  assert.equal(ak('plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web').status, 0);
+  assert.equal(ak('plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web').status, 0);
   const bad = ak('plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '开关未翻时看不到问候', '--uncovered', '其他页');
   assert.notEqual(bad.status, 0); assert.match(bad.stderr, /改坏了会怎样[\s\S]*未翻[\s\S]*直接写开关的值/);
   assert.equal(ak('plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页').status, 0);

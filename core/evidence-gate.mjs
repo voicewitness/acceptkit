@@ -154,11 +154,18 @@ export function reviewItems(r, opts = {}) {
     for (const ev of s.evidence || []) out.push({ key: rkey(`step:${sid}`, ev), scope: `step:${sid}`, ev, rv: withRv(rkey(`step:${sid}`, ev), ev) });
   return out;
 }
+// 步骤证据只证明「这一步做了」：同一步已有一份过了盲审（ok），之前被驳回的那几份算被取代 ——
+// 留在记录和报告里，但不再挡收口（否则唯一的出路是在原路径上改写证据文件，取证来源就说不清了）。
+export function supersededStepKeys(items) {
+  const okSteps = new Set(items.filter(i => i.scope.startsWith('step:') && i.rv.state === 'ok').map(i => i.scope));
+  return new Set(items.filter(i => okSteps.has(i.scope) && i.rv.state !== 'ok' && i.rv.state !== 'pending').map(i => i.key));
+}
 export function reviewGaps(r, dir = null) {
   const items = reviewItems(r, { dir });
+  const sup = supersededStepKeys(items);
   return {
     pending: items.filter(i => i.rv.state === 'pending').map(i => i.key),
-    rejected: items.filter(i => i.rv.state !== 'pending' && i.rv.state !== 'ok').map(i => `${i.key}(${i.rv.state})`),
+    rejected: items.filter(i => i.rv.state !== 'pending' && i.rv.state !== 'ok' && !sup.has(i.key)).map(i => `${i.key}(${i.rv.state})`),
     selfOnly: items.filter(i => i.rv.state === 'ok' && i.rv.by === 'self').map(i => i.key),
   };
 }
@@ -231,7 +238,10 @@ export function reviewPacket({ key, c, r, dir, expectOf, nodeOf, words = DEFAULT
       ? `执行者的归类：这次失败是${(isStep ? r.steps[scope.slice(5)] : v).failure_of === 'apparatus' ? '**装置**（取证手段）' : '**被测物**'}的`
       : '',
     // 步骤的 note 就是执行者对这张过程图的说法 —— 不放进包，复核人判不了 overclaim（note 被改写后，包里也必须看得到新说法）
-    isStep && r.steps?.[scope.slice(5)]?.note ? `执行者的说明：${r.steps[scope.slice(5)].note}` : '',
+    // 一步挂多张图时，步骤的 note 只剩最后一张的说法；每张图自己的说法在它的工具记录（label）里。
+    // 先用图自己的，否则复核人会拿 B 图的说明去核 A 图，判成 wrong（12-10 一次错配 6 张）。
+    (() => { if (!isStep) return ''; const own = isImage(ev) ? sidecarOf(dir, ev)?.meta?.label : '';
+      const note = own || r.steps?.[scope.slice(5)]?.note; return note ? `执行者的说明：${note}` : ''; })(),
     `证据：${ev}${f ? `\n绝对路径：${f}` : ''}${isImage(ev) ? '\n（这是图片：必须打开看，不许凭文件名判断）' : ''}`,
     f && isImage(ev) ? sidecarLines(dir, ev).join('\n') : '',
     body ? `── 证据原文 ──\n${body}\n── 原文完 ──` : '',
@@ -356,7 +366,7 @@ export function imageKind(dir, rel) {
 // 默认在界面上验：证据是读到结论那一刻的 app 截图（observe 的 UI 通道截的；app 自带的调试页也算界面）。
 // 只有用例里明确写了 via（log / diag / debugger / cli）和 why_not_ui（为什么界面上看不到）的断言，才用命令行手段验，
 // 而且证据要由 observe 亲自采（跑登记在操作库里的配方）—— 执行者自己交来的文件只能参考：它证明不了是当场读出来的。
-export const VIA_LABEL = { ui: '界面验证', log: '日志验证', diag: '诊断命令验证', debugger: '调试器验证', cli: '命令行验证' };
+export const VIA_LABEL = { ui: '界面验证', log: '日志验证', diag: '诊断命令验证', debugger: '调试器验证', cli: '命令行验证', sidecar: '外挂观测验证' };
 // 用例里每个节点都是 carrier=static（读源码、读构建产物，没有 app 画面可拍）：有效截图规则不管它。
 // 判据面本来就没有界面，为过闸去截一张无关的 app 画面，等于造证据（owner 定过：缺图不是缺口）。record / observe / next / 看板共用这一份
 export function staticOnlyCase(c) {
@@ -600,6 +610,8 @@ export function pick(obj, path) {
   }
   return cur;
 }
+// 正则开头写 (?i) 表示不分大小写（JS 正则不认行内写法，执行者照别的语言习惯写了会直接报错：12-08 跑分）
+const rx = re => { const m = /^\(\?i\)/.exec(String(re)); return m ? new RegExp(String(re).slice(4), 'i') : new RegExp(re); };
 const flatVals = V => V.flatMap(v => Array.isArray(v) ? v : [v]).filter(v => v !== null && v !== undefined && v !== '');
 export const PREDICATES = {
   nonempty: (V) => flatVals(V).length > 0,
@@ -608,17 +620,24 @@ export const PREDICATES = {
   any_eq:   (V, x) => flatVals(V).some(v => String(v) === String(x)),
   none_eq:  (V, x) => !flatVals(V).some(v => String(v) === String(x)),
   any_in:   (V, xs) => flatVals(V).some(v => xs.map(String).includes(String(v))),
-  gt:       (V, n) => V.length > 0 && V.every(v => Number(v) > n),
-  gte:      (V, n) => V.length > 0 && V.every(v => Number(v) >= n),
+  // 数值比较对列表里的每个数都比（读回一列价格 / 分数时常见；以前整个数组转成 NaN，静默判不成立：12-08 跑分）
+  gt:       (V, n) => flatVals(V).length > 0 && flatVals(V).every(v => Number(v) > n),
+  gte:      (V, n) => flatVals(V).length > 0 && flatVals(V).every(v => Number(v) >= n),
   count_gt: (V, n) => flatVals(V).length > n,
-  any_match:  (V, re) => flatVals(V).some(v => new RegExp(re).test(String(v))),
-  none_match: (V, re) => !flatVals(V).some(v => new RegExp(re).test(String(v))),
+  // 12-07 跑分实测缺这几个，执行者只好在页面脚本里先算成布尔再判 eq true，判据就看不出在比什么
+  lt:       (V, n) => flatVals(V).length > 0 && flatVals(V).every(v => Number(v) < n),
+  lte:      (V, n) => flatVals(V).length > 0 && flatVals(V).every(v => Number(v) <= n),
+  contains: (V, x) => flatVals(V).some(v => String(v).includes(String(x))),
+  all_match:  (V, re) => flatVals(V).length > 0 && flatVals(V).every(v => rx(re).test(String(v))),
+  any_match:  (V, re) => flatVals(V).some(v => rx(re).test(String(v))),
+  none_match: (V, re) => !flatVals(V).some(v => rx(re).test(String(v))),
+  all_eq:   (V, x) => flatVals(V).length > 0 && flatVals(V).every(v => String(v) === String(x)),
 };
 export function evalPredicate(V, pred) {
   const entries = Object.entries(pred || {});
   if (entries.length !== 1) throw new Error(`predicate 必须恰好一个键：${JSON.stringify(pred)}（可用：${Object.keys(PREDICATES).join(' ')}）`);
   const [k, x] = entries[0];
-  if (!PREDICATES[k]) throw new Error(`predicate 不认识：${k}（可用：${Object.keys(PREDICATES).join(' ')}）`);
+  if (!PREDICATES[k]) throw new Error(`predicate 不认识：${k}（可用：${Object.keys(PREDICATES).join(' ')}）${/match|regex|re$/i.test(k) ? '。正则判单个字符串也用 any_match（值会当成一条），不分大小写在正则前加 (?i)' : ''}`);
   return PREDICATES[k](V, x);
 }
 export const fmtPred = p => Object.entries(p || {}).map(([k, x]) => `${k}${x === true ? '' : ' ' + JSON.stringify(x)}`).join('');

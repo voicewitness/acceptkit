@@ -183,7 +183,7 @@ export async function runHook({ host, id, hooks, decide, stdinText, statePath = 
 export function verdictOf(hook, ret) {
   if (ret && typeof ret === 'object' && ret.decision) return { decision: ret.decision, reason: ret.reason || '' };
   if (ret && Array.isArray(ret.cards)) {
-    const doable = ret.cards.filter(c => c.kind !== 'attention');
+    const doable = ret.cards.filter(c => !['attention', 'device_wait'].includes(c.kind));
     if (!doable.length) return { decision: 'allow' };
     const c = doable[0];
     return { decision: hook.mode === 'continue' ? 'continue' : hook.mode === 'block' ? 'deny' : 'remind', reason: `${c.title || c.kind}${c.note ? `：${c.note}` : ''}` };

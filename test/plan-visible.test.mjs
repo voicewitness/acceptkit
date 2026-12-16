@@ -20,7 +20,7 @@ test('没跑过的评审单：进需求列表、有自己的面板、finding 进
     preconditions: [{ text: '已登录', op_id: 'login' }, '网络正常'],
     tree: [{ op: '打开「首页」', tags: { carrier: 'page' }, shows: ['你好'], expect: [{ id: 'E1', assert: '页面顶部显示「你好」' }] }] }));
   const ak = (...a) => { const r = spawnSync(process.execPath, [BIN, ...a], { cwd: dir, encoding: 'utf8', env: { ...process.env, ACCEPTKIT_PROJECT: dir, HOME: dir } }); assert.equal(r.status, 0, a.join(' ') + '\n' + r.stderr); return r; };
-  ak('plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
+  ak('plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '首页问候', '--platform', 'web');
   ak('plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页');
   ak('plan', 'finding', 'D1', '--what', '问候语要不要跟着系统语言变', '--kind', 'spec_unclear', '--impact', '只影响首页问候语这一处',
     '--why', '需求文档没写多语言', '--option', '跟着变 => 要补多语言用例', '--option', '固定中文 => 不用补', '--recommend', '固定中文：需求只提了中文', '--decide', '问候语跟不跟系统语言？');

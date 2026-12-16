@@ -311,7 +311,7 @@ export async function startServer({ roots, port = 9470, host = '127.0.0.1' }) {
         }
         // answer：通用的看板答复（卡片自带「怎么答」，见 core/cards.mjs answerItem）。页面只给 key、选了第几个、写了什么；
         // 命令从服务端现算的 next 卡片里取 —— 页面传来的东西不进命令词，只进 --quote / 选项序号
-        let answerArgv = null, answerLabel = '';
+        let answerArgv = null, answerLabel = '', answerSlots = null;
         if (action === 'answer') {
           if (!/^[A-Za-z0-9._-]+$/.test(b.demand || '') || !ok(b.key)) return send(400, JSON.stringify({ error: '缺需求 / 答的是哪一件' }), 'application/json');
           const nx = await new Promise(done => { const ch = spawn(process.execPath, [join(REPO_ROOT, 'bin', 'acceptkit.mjs'), 'next', b.demand, '--json'], { cwd: p.root, env: { ...process.env, ACCEPTKIT_PROJECT: p.root }, stdio: ['ignore', 'pipe', 'ignore'] });
@@ -323,7 +323,8 @@ export async function startServer({ roots, port = 9470, host = '127.0.0.1' }) {
           if (i !== null && !opt) return send(400, JSON.stringify({ error: '选项不对，刷新一下再选' }), 'application/json');
           if (!opt && item.pick === 'required') return send(400, JSON.stringify({ error: '先选一项' }), 'application/json');
           if (!opt && !note) return send(400, JSON.stringify({ error: '选一项，或写下你的答复' }), 'application/json');
-          answerArgv = [...item.argv, ...(opt ? opt.args : [])]; answerLabel = opt ? opt.label : '';
+          if (opt?.note === 'required' && !note) return send(400, JSON.stringify({ error: `选「${opt.label}」要写一句说明` }), 'application/json');
+          answerArgv = [...item.argv, ...(opt ? opt.args : [])]; answerLabel = opt ? opt.label : ''; answerSlots = item.slots || [];
         }
         if (action !== 'approve' && action !== 'answer' && action !== 'close-demand' && !note) return send(400, JSON.stringify({ error: action === 'return' ? '写一句为什么退回、要怎么改' : action === 'ack' ? '写下你的答复' : '写下你的决定' }), 'application/json');
         b.by = ownerIdentity();
@@ -340,7 +341,8 @@ export async function startServer({ roots, port = 9470, host = '127.0.0.1' }) {
         });
         let r = { code: 0, out: '' };
         // 一组阻塞一条命令答完（逐条答的话中途失败会留下一半答了、一半没答）；原话用 --k=v 传，以 -- 开头也不会被当成参数
-        if (action === 'answer') r = await runOne([...answerArgv, `--by=${b.by}`, `--quote=${b.quote}`]);
+        // 答的人、原话按卡片上的空填（阻塞的原话参数是 --answer），不在这里按命令写死
+        if (action === 'answer') r = await runOne([...answerArgv, ...answerSlots.filter(x => x.flag).map(x => `${x.flag}=${x.name === 'by' ? b.by : b.quote}`)]);
         else if (action === 'ack') r = await runOne(['blockers', b.demand, `--ack=${blockerIds.join(',')}`, `--answer=${b.quote}`, `--by=${b.by}`]);
         else if (action === 'close-demand') r = await runOne(['demand', 'close', b.demand, `--status=${closeStatus}`, ...(closeSupersededBy ? [`--superseded-by=${closeSupersededBy}`] : []), `--by=${b.by}`, `--why=${b.quote}`]);
         else r = await runOne(['plan', action, b.demand, ...target, `--by=${b.by.trim()}`, `--quote=${b.quote.trim()}`]);
@@ -356,7 +358,7 @@ export async function startServer({ roots, port = 9470, host = '127.0.0.1' }) {
             if (nx.code !== 0) return;
             let cards = [];
             try { cards = JSON.parse(nx.out).cards || []; } catch { return; }
-            if (!cards.some(c => c.kind !== 'attention')) return;
+            if (!cards.some(c => !['attention', 'device_wait'].includes(c.kind))) return;
             return wakeDemand(p.root, b.demand, { reason: `看板提交 ${action}` });
           }).catch(() => { /* 唤醒失败只记日志，不影响看板 */ });
         }

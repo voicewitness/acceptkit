@@ -90,7 +90,7 @@ test("自动批准（命令行）：批准后改判法不找 owner —— 先记
   const cf = join(dir, "cases", "c1.case.json");
   writeFileSync(cf, JSON.stringify({ case: "c1", title: "首页问候语", platform: "web", classifications: { carrier: ["page"] },
     tree: [{ op: "打开首页", tags: { carrier: "page" }, shows: ["你好"], expect: [{ id: "E1", assert: "页面顶部显示「你好」", judge: "human", human_why: "人看" }] }] }));
-  ok(dir, "plan", "new", "D1", "--no-code", "--why", "夹具：没有代码改动", "--title", "首页问候", "--platform", "web");
+  ok(dir, "plan", "new", "D1", "--no-code", "--no-requirement", "夹具：没有需求原文", "--why", "夹具：没有代码改动", "--title", "首页问候", "--platform", "web");
   ok(dir, "plan", "add-case", "D1", "--surface", "S1", "--change", "首页加了问候语", "--reuse", "c1", "--risk", "看不到问候", "--uncovered", "其他页");
   ok(dir, "plan", "approve", "D1", "--by", "owner", "--quote", "可以");
 
@@ -103,7 +103,7 @@ test("自动批准（命令行）：批准后改判法不找 owner —— 先记
   // E1 记了通过，然后改判法（人判 → 机判）：不出 owner 卡，执行者先记下才能跑
   const runId = readdirSync(join(dir, "runs"))[0];
   const rp = join(dir, "runs", runId, "result.json"), r = JSON.parse(readFileSync(rp, "utf8"));
-  r.results.E1 = { status: "pass", actual: "看到了", evidence: [] }; writeFileSync(rp, JSON.stringify(r));
+  r.results.E1 = { status: "pass", actual: "看到了", evidence: ["shots/obs-E1.ui.png"] }; writeFileSync(rp, JSON.stringify(r));
   delete c.tree[0].expect[0].judge; delete c.tree[0].expect[0].human_why; writeFileSync(cf, JSON.stringify(c));
   assert.match(ak(dir, "run", "c1", "--demand", "D1").stderr, /先记下再跑（不用等 owner）/);
   const cs = JSON.parse(ok(dir, "next", "D1", "--json").stdout).cards;
@@ -113,6 +113,7 @@ test("自动批准（命令行）：批准后改判法不找 owner —— 先记
   assert.match(rec.stdout, /判法改了 · 通过，旧结论作废重测/);
   assert.match(rec.stdout, /E1（原 pass）/);
   assert.equal(JSON.parse(readFileSync(rp, "utf8")).results.E1.status, "todo", "旧结论作废");
+  assert.deepEqual(JSON.parse(readFileSync(rp, "utf8")).results.E1.superseded, ["shots/obs-E1.ui.png"], "作废结论的图留在被替换台账里，不成孤儿");
   assert.notEqual(ak(dir, "plan", "recheck", "D1", "--why", "x", "--by", "owner", "--quote", "好").status, 0, "不再收 owner 认的参数");
   ok(dir, "run", "c1", "--demand", "D1");
   assert.match(ok(dir, "plan", "show", "D1").stdout, /自动批准 A2/);

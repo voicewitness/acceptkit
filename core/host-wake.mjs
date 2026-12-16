@@ -22,8 +22,9 @@ export const WAKE_HOSTS = {
     bin: 'claude',
     envSession: ['CLAUDE_CODE_SESSION_ID'],
     envMarkers: ['CLAUDE_CODE_SESSION_ID', 'CLAUDECODE', 'CLAUDE_PROJECT_DIR'],
-    resume: ['--bg', '--resume', '{session}', '-p', '{prompt}'],
-    spawn: ['--bg', '-p', '{prompt}'],
+    // --bg 和 -p 互斥（-p 不开交互会话，后台任务就没法 attach），提示词直接当位置参数
+    resume: ['--bg', '--resume', '{session}', '{prompt}'],
+    spawn: ['--bg', '{prompt}'],
     backgroundNative: true,
   },
   cursor: {
@@ -38,8 +39,9 @@ export const WAKE_HOSTS = {
     bin: 'codex',
     envSession: ['CODEX_THREAD_ID', 'CODEX_SESSION_ID'],
     envMarkers: ['CODEX_THREAD_ID', 'CODEX_CI', 'CODEX_SANDBOX'],
-    resume: ['exec', 'resume', '{session}', '{prompt}'],
-    spawn: ['exec', '{prompt}'],
+    // 需求目录常不是 git 仓：不带 --skip-git-repo-check 时 codex exec 一起来就退出
+    resume: ['exec', 'resume', '--skip-git-repo-check', '{session}', '{prompt}'],
+    spawn: ['exec', '--skip-git-repo-check', '{prompt}'],
     backgroundNative: false,
   },
   'gemini-cli': {
@@ -281,6 +283,15 @@ export async function wakeSession(target, prompt, opts = {}) {
       child.once('spawn', () => { if (!settled) { settled = true; done({ ok: true, pid: child.pid }); } });
     });
     if (!started.ok) return { ok: false, mode: plan.mode, host: plan.host, session: plan.session, bin, args, logFile, error: started.error };
+    // 起得来不等于活着：几秒内带错退出（参数不认、目录不受信任…）算唤醒失败，否则调用方会以为有人在干活
+    const early = await new Promise(done => {
+      const t = setTimeout(() => done(null), opts.settleMs ?? 4000);
+      child.once('exit', code => { clearTimeout(t); done(code); });
+    });
+    if (early !== null && early !== 0) {
+      let tail = ''; try { tail = readFileSync(logFile, 'utf8').trim().split('\n').slice(-3).join(' ').slice(0, 300); } catch { /* 日志读不到就只报退出码 */ }
+      return { ok: false, mode: plan.mode, host: plan.host, session: plan.session, bin, args, logFile, error: `拉起后立即退出（退出码 ${early}）${tail ? '：' + tail : ''}` };
+    }
     child.unref();
     stampCooldown(lockDir, dedupeKey, { mode: plan.mode, host: plan.host, session: plan.session, pid: started.pid, logFile });
     return { ok: true, mode: plan.mode, host: plan.host, session: plan.session, cwd: plan.cwd, bin, args, pid: started.pid, logFile };

@@ -26,7 +26,7 @@ test('界面上验的断言照旧核对界面字；读文件的断言里「」�
       { id: 'E2', assert: '命中计数记下了调用', via: 'cli', why_not_ui: '计数只在工具输出里', see: ['看计数文件里「-ResourceLoader.pathForURL:」这一行的 hits 是不是 ≥ 1'] },
     ] }] }));
   const ak = (...a) => spawnSync(process.execPath, [BIN, ...a], { cwd: dir, encoding: 'utf8', env: { ...process.env, ACCEPTKIT_PROJECT: dir, HOME: dir } });
-  assert.equal(ak('plan', 'new', 'D1', '--no-code', '--why', '夹具：没有代码改动', '--title', '首页', '--platform', 'web').status, 0);
+  assert.equal(ak('plan', 'new', 'D1', '--no-code', '--no-requirement', '夹具：没有需求原文', '--why', '夹具：没有代码改动', '--title', '首页', '--platform', 'web').status, 0);
   assert.equal(ak('plan', 'add-case', 'D1', '--surface', 'S1', '--change', '首页加了问候语', '--reuse', 'c1', '--risk', '看不到问候', '--uncovered', '其他页').status, 0);
   const r = ak('clarify', 'c1', '--json');
   const miss = JSON.parse(r.stdout).items.filter(i => /逐字找不到/.test(i.msg));

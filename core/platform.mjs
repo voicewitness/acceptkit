@@ -57,6 +57,8 @@ export function platformOfUdid(udid) {
   const s = String(udid || '');
   if (/^avd:/i.test(s)) return 'android';
   if (/^emulator-\d+$/.test(s)) return 'android';
+  // adb 网络设备（adb connect host:port）的 serial 就是 host:port；地址固定的转发口可以直接当身份写进白名单
+  if (/^[\w.-]+:\d{2,5}$/.test(s)) return 'android';
   if (/^[0-9A-F-]{36}$/i.test(s)) return 'ios';
   if (/^[0-9A-Za-z]+$/.test(s) && !s.includes('-')) return 'android';
   return null;

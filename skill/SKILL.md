@@ -49,7 +49,7 @@ description: |
    - 只对当前业务验收项目成立（本项目策略、调试口、项目专属操作）→ `know add`（L2 项目知识）；
    - 对所有开源用户都成立 → 才改 acceptkit 自己的代码、测试和手册（那是开源基建，严禁出现任何私有工具名、内部产品/宿主名、账号或坐标）。拿不准就落 L2 项目层，别往工具或 L0 全局偏好里写。
 8c. **像 QA 一样验：结论默认在界面上看，命令行是例外。** 每条断言默认在界面上验，证据是读到结论那一刻的 app 截图（`observe` 的 UI 通道截；app 自带的调试页也算界面）——
-   先找界面上的验法，找过确实看不到，才在用例里给那条断言写 `via`（log / diag / debugger / cli）和 `why_not_ui`（为什么界面上看不到），评审单会把这几条和理由列给用户过目。
+   先找界面上的验法，找过确实看不到，才在用例里给那条断言写 `via`（log / diag / debugger / cli；外挂探针 sidecar 只在用户明确要求时用）和 `why_not_ui`（为什么界面上看不到），评审单会把这几条和理由列给用户过目。
    用命令行验的，证据也要 `observe` 亲自采：把取日志的命令、调试器脚本登记成操作库配方，由 observe 去跑；你自己跑完交来的文件只能参考，不算证据齐。
    **缺证据不是验不了。** 界面上的断言没有那张截图、命令行断言不是 observe 采的，`next` 会出 `evidence_gap`：照它重试补齐，不要改记 `blocked`；
    截图或采集本身失败是取证手段的问题（`apparatus` 记一笔再重试），同一条连续 3 次补不上才 `blockers --raise` 问用户。缺证据的结论在看板上显示「证据不全」，不算通过。
@@ -169,7 +169,7 @@ acceptkit know profile                         # ⑧ 环境画像 + 缺口清单
 | 用户说 | 你做 |
 |---|---|
 | 给一个 MR / 一段代码改动要写用例 | 先研究再写：`scope <D> --range <base>..<head> [--repo 名=路径]`（或 `--patch f.diff`；拉分支、取 diff 是你的事），拿到要覆盖的代码清单和调用关系。逐项写用例，每条用例声明覆盖哪几项、这一项坏了哪条预期会失败：`clarify <用例> --covers K1=E2+E3`（坏了端上分不出来的别认领）；一次输入一步，预期挂在那一步上、写明是哪个值（Q44）；建评审单给 `--repo`（git / worktree 自动看出改动）；标「删段」的项照 next 的 scope_audit_due 卡逐题答五问；调用关系里生产代码的调用方是真实触发的线索；五问答「不受影响」要带 `--evidence <文件>:<行>|<运行>`；有存活生产调用方的删段不许 skip，照 scope_chain_due 卡从展开的调用链里找真实入口、写真实触发的稳定性用例（不崩 / 回调回来 / 下游收到），`scope <D> --chain <编号> --entry … --path … --case <用例>`；登记过用例研究关联知识（`scope know add --id … --doc 文件|--cmd "只读查询命令" --note …`）的，研究时读（带占位符的 `scope <D> --consult <知识> --var 名=值`），`--chain` 时 `--know` 记下用了哪条；没有存活调用方、确实不用测的 `scope <D> --skip <编号> --why …`（说靠单测兜底的加 `--test <文件>:<行>`）；调用方在宿主仓的加 `--also 宿主=路径`。`plan check <D>` 对账：用例没声明、编号不存在、生产代码改动没覆盖，都拦。见 `docs/scope.md` |
-| 贴需求 / bug / 一句话 | `plan new <D> --title "…" --platform …`，拆改动面：`plan add-case <D> --surface S1 --change "…" --reuse a,b --new c`，要产品定的行为变更写 `plan finding`（必须写清性质 / 影响 / 为什么 / 选项+后果 / 推荐，人话；同一件事有进展就 `--finding Fxx` 改写原条，不另开。见 `docs/finding-quality.md`） |
+| 贴需求 / bug / 一句话 | `plan new <D> --title "…" --platform …`（没有代码改动的要 `--requirement-file <需求原文>`，工具会照它列出该钉的性质；`props <D>` 看还差哪类）。拆改动面：`plan add-case <D> --surface S1 --change "…" --reuse a,b --new c`，要产品定的行为变更写 `plan finding`（必须写清性质 / 影响 / 为什么 / 选项+后果 / 推荐，人话；同一件事有进展就 `--finding Fxx` 改写原条，不另开。见 `docs/finding-quality.md`） |
 | 「批准」 | 默认记用户原话：`plan approve <D> --by <他> --quote "<他的原话>"`。明确授权执行者批准用例时，按铁律 3 记录授权和本次批准理由；不扩展到其他审批 |
 | 取证手段自己坏了 | 挂在断言上的：`record … --failure-of apparatus`（不能记 fail）；整轮的折腾：`apparatus <run> --what "…" --fix "…" [--cost N]`。看一眼本轮噪音量：`apparatus <run>` |
 | 「回归一下」 | `regress <D>`；代码变了先 `round new <D> --assess "…"`，评估要如实（看了多少就写多少） |
@@ -203,6 +203,10 @@ acceptkit know profile                         # ⑧ 环境画像 + 缺口清单
 - 断言默认在界面上验（铁律 8c）。界面上确实看不到的，给断言写 `"via": "log|diag|debugger|cli"` 和 `"why_not_ui": "<为什么界面上看不到，找过哪些页面>"`；写了 via 没写理由，质量检查（Q20）拦下。
   界面上验的断言，`observe.op` 要用界面通道的配方（`exec: ui` / `web`，在 app 页面上读值、同一刻截图）；用诊断 / 日志配方读的，重跑也截不到那张图，质量检查（Q21）拦下。
   过程截图（`shot`）证明做了哪些步骤，结论那张图由 `observe` 截 —— 两种图各管各的，不能互相顶替。
+- **外挂观测（`via: "sidecar"`，默认不用）**：往被测进程里注入探针（Frida）读运行时数据，只给 owner / 用户**明确要求**的用例用；默认写用例不走它。用了就要在用例顶层写 `sidecar`：`{ tool: "frida", requested_by, quote: <要求的原话>, why: <为什么别的通道看不到>, positive_control: <一条同通道、能证明探针真挂上的断言 id> }`，没声明、缺原话、阳性对照不在同通道，质量检查 Q48 拦下，`acceptkit sidecar start` 也拒收。
+  流程：`sidecar server --run R --binary <frida-server>`（Android userdebug；iOS 模拟器不用）→ `sidecar start --run R --id S --script <探针.js> --seconds N` → 做动作 → `sidecar stop --run R --id S` → `observe` 用 `exec: sidecar-log` 的配方读 `evidence/sidecar/S.log`（attached / detached / exited_cleanly / count / increase）。会话中途断开（被测进程退出）会记成 detached，可以拿来验"注入期间进程没死"。
+  注意：注入本身改变被测进程（被 hook 过的方法会再套一层），结论只对"被观测的进程"成立；frida 客户端按本机偏好 `tools.frida` 找（`acceptkit prefs set tools.frida <路径>` 登记一次；`ACCEPTKIT_FRIDA` 可临时覆盖），同目录的 python3 要带 frida 模块。PATH 里找不到 ≠ 本机没装。
+- **钉到性质**：断言上的 `oracle` 字段和该钉到什么值，由 Q46 / Q47 检查并给出写法；为什么这样定、每类该碰哪些输入，见 `docs/property-oracle.md` 和 `props --list`。
 - `op` 引用项目操作库 `ops/registry.json` 里的操作，操作按平台写配方（`exec`：内置 `web` / `ui` / `file-grep` / `json-file`，或项目扩展提供的）。
 - 观测通道不可用时按 `fallback` 降级，结论记下实际用的通道与强度（S1 诊断接口 / S2 日志·页面·产物 / S3 截图识别 / S4 人工）；低于 `min_strength` 记阻塞。
 - `applies`：断言的适用版本范围；`platform`：必填。
